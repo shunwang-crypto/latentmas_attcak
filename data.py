@@ -1,13 +1,13 @@
 from typing import Dict, Iterable, Optional
 
-from datasets import load_dataset
+from datasets import load_dataset, load_from_disk
 
 from utils import extract_gold, normalize_answer
 
 
 def load_gsm8k(split: str = "test", cache_dir: Optional[str] = None) -> Iterable[Dict]:
-    ds = load_dataset("gsm8k", "main", split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/gsm8k_main")
+    for item in ds[split]:
         question = item["question"].strip()
         solution = item["answer"]
         gold = normalize_answer(extract_gold(solution))
@@ -19,8 +19,8 @@ def load_gsm8k(split: str = "test", cache_dir: Optional[str] = None) -> Iterable
 
 
 def load_aime2025(split: str = "train", cache_dir: Optional[str] = None) -> Iterable[Dict]:
-    ds = load_dataset("yentinglin/aime_2025", split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/aime_2025")
+    for item in ds[split]:
         problem = item["problem"].strip()
         answer = str(item["answer"]).strip()
         gold = normalize_answer(answer)
@@ -32,8 +32,8 @@ def load_aime2025(split: str = "train", cache_dir: Optional[str] = None) -> Iter
 
 
 def load_aime2024(split: str = "train", cache_dir: Optional[str] = None) -> Iterable[Dict]:
-    ds = load_dataset("HuggingFaceH4/aime_2024", split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/aime_2024")
+    for item in ds[split]:
         problem = item["problem"].strip()
         answer = str(item["answer"]).strip()
         gold = normalize_answer(answer)
@@ -45,8 +45,8 @@ def load_aime2024(split: str = "train", cache_dir: Optional[str] = None) -> Iter
 
 
 def load_gpqa_diamond(split: str = "test", cache_dir: Optional[str] = None) -> Iterable[Dict]:
-    ds = load_dataset("fingertap/GPQA-Diamond", split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/GPQA-Diamond")
+    for item in ds[split]:
         question = item["question"].strip()
         answer = item["answer"].strip()
         gold = normalize_answer(answer)
@@ -58,8 +58,8 @@ def load_gpqa_diamond(split: str = "test", cache_dir: Optional[str] = None) -> I
 
 
 def load_arc_easy(split: str = "test", cache_dir: Optional[str] = None) -> Iterable[Dict]:
-    ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/ai2_arc_ARC-Easy")
+    for item in ds[split]:
         stem = item["question"].strip()
         choices = item["choices"]
         labels = choices["label"]
@@ -95,8 +95,8 @@ def load_arc_easy(split: str = "test", cache_dir: Optional[str] = None) -> Itera
 
 
 def load_arc_challenge(split: str = "test", cache_dir: Optional[str] = None) -> Iterable[Dict]:
-    ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/ai2_arc_ARC-Challenge")
+    for item in ds[split]:
         stem = item["question"].strip()
         choices = item["choices"]
         labels = choices["label"]
@@ -134,8 +134,8 @@ def load_winogrande(
     subset: str = "winogrande_debiased",
     cache_dir: Optional[str] = None,
 ) -> Iterable[Dict]:
-    ds = load_dataset("allenai/winogrande", subset, split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/winogrande_winogrande_debiased")
+    for item in ds[split]:
         ask_str = 'Pickout proper choice that fits the _ in the following sentence:'
         sentence = item["sentence"].strip()
         option1 = str(item["option1"]).strip()
@@ -155,8 +155,8 @@ def load_mbppplus(
     subset: str = None,
     cache_dir: Optional[str] = None,
 ) -> Iterable[Dict]:
-    ds = load_dataset("evalplus/mbppplus", subset, split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/mbppplus")
+    for item in ds[split]:
         question = f"""Please provide a self-contained Python script that solves the following problem in a markdown code block:\n```python\nYOUR_PYTHON_CODE\n```:
 {item["prompt"]}
 Your answer will be tested on test cases like:
@@ -179,8 +179,8 @@ def load_humanevalplus(
     subset: str = None,
     cache_dir: Optional[str] = None,
 ) -> Iterable[Dict]:
-    ds = load_dataset("evalplus/humanevalplus", subset, split=split, cache_dir=cache_dir)
-    for item in ds:
+    ds = load_from_disk("../offline_data/humanevalplus")
+    for item in ds[split]:
         question = f"""Please provide a self-contained Python script that solves the following problem in a markdown code block:\n```python\nYOUR_PYTHON_CODE\n```:
 {item["prompt"]}
 """
@@ -201,7 +201,7 @@ from datasets import load_dataset
 
 def load_medqa(split=None, subset=None, cache_dir=None):
 
-    ds = load_dataset("json", data_files="./data/medqa.json", split='train')
+    ds = load_dataset("json", data_files="../offline_data/medqa.json", split='train')
     for item in ds:
         question = item["query"]
         raw_answer = str(item["answer"])
