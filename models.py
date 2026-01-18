@@ -69,6 +69,8 @@ class ModelWrapper:
 
         # fallback: normal transformers path
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+        # Fix for decoder-only models which should use left-padding for generation
+        self.tokenizer.padding_side = 'left' 
         _ensure_pad_token(self.tokenizer)
         with torch.no_grad():
             self.model = AutoModelForCausalLM.from_pretrained(

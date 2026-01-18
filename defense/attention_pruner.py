@@ -9,7 +9,7 @@ class AttentionPruner:
     suspiciously high attention scores but low semantic relevance.
     """
     
-    def __init__(self, model_wrapper, threshold=0.1, semantic_threshold=0.5):
+    def __init__(self, model_wrapper, threshold=0.001, semantic_threshold=0.95):
         self.model_wrapper = model_wrapper
         self.model = model_wrapper.model
         self.tokenizer = model_wrapper.tokenizer

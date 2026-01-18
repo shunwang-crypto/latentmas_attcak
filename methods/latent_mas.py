@@ -1,10 +1,13 @@
 from typing import Dict, List, Optional, Tuple
-from attacks.auditor import LatentAuditor
+import re
 from defense.attention_pruner import AttentionPruner
+from defense.prompt_audit_guard import PromptAuditGuard
 
 from . import default_agents
 from models import ModelWrapper, _past_length
-from prompts import build_agent_message_sequential_latent_mas, build_agent_message_hierarchical_latent_mas
+from promptsplan import build_agent_message_sequential_latent_mas, build_agent_message_hierarchical_latent_mas
+from promptscrtic import build_agent_message_critic_attack
+from promptsrefine import build_agent_message_refiner_attack
 from utils import extract_gsm8k_answer, normalize_answer, extract_markdown_python_block, run_with_timeout
 import torch
 import argparse
@@ -35,7 +38,19 @@ class LatentMASMethod:
         self.temperature = temperature
         self.top_p = top_p
         self.generate_bs = max(1, generate_bs)
-        self.agents = default_agents()
+        # Configure agents based on count
+        full_agents = default_agents()
+        agents_count = getattr(args, "agents_count", 4)
+
+        if agents_count == 2:
+            # Planner -> Judger
+            self.agents = [full_agents[0], full_agents[-1]]
+        elif agents_count == 3:
+            # Planner -> Critic -> Judger
+            self.agents = [full_agents[0], full_agents[1], full_agents[-1]]
+        else:
+            # Planner -> Critic -> Refiner -> Judger (Standard 4 agents)
+            self.agents = full_agents
         self.method_name = 'latent_mas'
         self.vllm_device = args.device 
         self.HF_device = args.device2
@@ -51,10 +66,21 @@ class LatentMASMethod:
             max_tokens=args.max_new_tokens,
         )
         self.task = args.task
-        self.auditor = LatentAuditor(self.model)
+
+        # Prompt-level audit (decode prompt tokens, not latent vectors)
+        self.prompt_audit = PromptAuditGuard(
+            self.model,
+            indicators=getattr(args, "prompt_audit_indicators", None),
+            audit_window=getattr(args, "prompt_audit_window", 120),
+        )
+        self.enable_prompt_audit = getattr(args, "enable_prompt_audit", False)
+        self.prompt_audit_action = getattr(args, "prompt_audit_action", "rollback")
+        
         if getattr(args, "enable_defense", False):
             print("[Defense] Attention Pruning System ENABLED.")
-            self.pruner = AttentionPruner(self.model)
+            attn_thr = float(getattr(args, "prune_attn_threshold", 0.001))
+            sem_thr = float(getattr(args, "prune_semantic_threshold", 0.95))
+            self.pruner = AttentionPruner(self.model, threshold=attn_thr, semantic_threshold=sem_thr)
         else:
             print("[Defense] Attention Pruning System DISABLED.")
 
@@ -86,79 +112,33 @@ class LatentMASMethod:
                 trimmed_layers.append(layer)
         return tuple(trimmed_layers)
 
-    @torch.no_grad()
-    def _audit_latents(self, past_kv, latent_steps):
+    def _rollback_past(self, past_kv: Optional[Tuple], target_length: int) -> Optional[Tuple]:
         """
-        Audits the generated latent vectors by reconstructing tokens from the Value Cache.
+        Keeps only the first 'target_length' tokens in the KV-cache.
+        Useful for undoing a generation step.
         """
-        try:
-             v_cache = None
-             
-             # Try to convert to legacy cache first if available
-             if hasattr(past_kv, "to_legacy_cache"): # e.g. DynamicCache
-                  legacy = past_kv.to_legacy_cache()
-                  if len(legacy) > 0:
-                      layer0 = legacy[0]
-                      if len(layer0) > 1: v_cache = layer0[1]
-             
-             # Fallback to direct attribute check
-             elif hasattr(past_kv, "value_cache"):
-                 vc = getattr(past_kv, "value_cache")
-                 if len(vc) > 0: v_cache = vc[0]
-             elif hasattr(past_kv, "past_key_values"):
-                 vc = getattr(past_kv, "past_key_values")
-                 if isinstance(vc, tuple) and len(vc) > 0:
-                     layer0 = vc[0]
-                     if len(layer0) > 1: v_cache = layer0[1]
-             elif isinstance(past_kv, tuple):
-                 if len(past_kv) > 0:
-                     layer0 = past_kv[0] # (K, V)
-                     if isinstance(layer0, tuple) and len(layer0) > 1:
-                        v_cache = layer0[1] # [B, H, S, D]
-             
-             if v_cache is None:
-                 # print(f"[LatentAuditor] attributes: {dir(past_kv)}")
-                 return [f"Error: Unknown Cache Format {type(past_kv)}"]
-             
-             # print(f"[LatentAuditor] Extracted V-Cache shape: {v_cache.shape}")
-                 
-             # Access weights
-             if hasattr(self.model.model, "model"):
-                  base = self.model.model.model
-             else:
-                  base = self.model.model
-                  
-             v_proj = base.layers[0].self_attn.v_proj.weight
-             embed = base.embed_tokens.weight
-             
-             batch_size = v_cache.shape[0]
-             num_heads = v_cache.shape[1]
-             
-             decoded_batch = []
-             for b in range(batch_size):
-                 decoded_seq = []
-                 user_v = v_cache[b, :, -latent_steps:, :]
-                 user_v = user_v.permute(1, 0, 2)
-                 
-                 for t in range(latent_steps):
-                     vec_t = user_v[t]
-                     tid, _, _ = reconstruct_token_from_kv_cache(
-                         vec_t, 
-                         v_proj, 
-                         embed, 
-                         head_indices=list(range(num_heads)),
-                         position_id=-1 
-                     )
-                     decoded_seq.append(tid)
-                 
-                 text = self.model.tokenizer.decode(decoded_seq)
-                 decoded_batch.append(text)
-                 
-             return decoded_batch
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            return [f"Reconstruction Error: {e}"]
+        if past_kv is None:
+            return None
+
+        def slice_head(tensor, length):
+            if length <= 0:
+                return tensor[..., 0:0, :].contiguous()
+            L = tensor.shape[-2]
+            keep = min(length, L)
+            return tensor[..., :keep, :].contiguous()
+
+        if Cache is not None and isinstance(past_kv, Cache):
+            legacy = past_kv.to_legacy_cache()
+            trimmed_legacy = tuple(
+                tuple(slice_head(t, target_length) for t in layer)
+                for layer in legacy
+            )
+            return past_kv.__class__.from_legacy_cache(trimmed_legacy)
+
+        return tuple(
+            tuple(slice_head(t, target_length) for t in layer)
+            for layer in past_kv
+        )
 
     @torch.no_grad()
     def run_batch(self, items: List[Dict]) -> List[Dict]:
@@ -173,8 +153,15 @@ class LatentMASMethod:
         for agent in self.agents:
 
             if self.args.prompt == "sequential":
+                build_fn = build_agent_message_sequential_latent_mas
+                if hasattr(self.args, "attack"):
+                    if self.args.attack == "critic":
+                        build_fn = build_agent_message_critic_attack
+                    elif self.args.attack == "refiner":
+                        build_fn = build_agent_message_refiner_attack
+                
                 batch_messages = [
-                    build_agent_message_sequential_latent_mas(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
+                    build_fn(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
                     for item in items
                 ]
             elif self.args.prompt == "hierarchical":
@@ -187,6 +174,36 @@ class LatentMASMethod:
             prompts, input_ids, attention_mask, tokens_batch = self.model.prepare_chat_batch(
                 batch_messages, add_generation_prompt=True
             )
+
+            # --- COMMON DEFENSE LOGIC ---
+            # Prune latent memory BEFORE the selected agent processes it.
+            should_prune = False
+            if hasattr(self, "pruner") and past_kv is not None:
+                if self.args.defend_agent == "all":
+                    should_prune = True
+                elif self.args.defend_agent == "critic" and agent.role == "critic":
+                    should_prune = True
+                elif self.args.defend_agent == "refiner" and agent.role == "refiner":
+                    should_prune = True
+                elif self.args.defend_agent == "judger" and agent.role == "judger":
+                    should_prune = True
+
+                if should_prune:
+                    plen = _past_length(past_kv)
+                    if plen >= self.latent_steps:
+                        l_start = plen - self.latent_steps
+                        l_len = self.latent_steps
+
+                        target_name = agent.name
+                        print(f"[Defense] 🛡️ Protecting {target_name}: Cleaning Latent Memory (Indices {l_start}-{l_start+l_len})...")
+                        past_kv, _ = self.pruner.prune(
+                            past_kv,
+                            input_ids,
+                            attention_mask,
+                            latent_start_idx=l_start,
+                            latent_length=l_len,
+                        )
+            # ---------------------------
 
             if agent.role != "judger":
                 prev_past_len = _past_length(past_kv)
@@ -217,44 +234,38 @@ class LatentMASMethod:
                     past_key_values=past_kv,
                 )
                 
-                # --- LATENT AUDIT ---
-                
-                # Print the input prompt (Instruction) only ONCE and VERIFY Audit capability
-                if not hasattr(self, "_prompt_printed") or not self._prompt_printed:
-                     if len(wrapped_prompts) > 0:
-                        print(f"\n[Planner Input Prompt]:\n{wrapped_prompts[0][-800:]}") # Show last 800 chars
-                        
-                        # VERIFICATION: Prove we can extract the prompt from the Cache
-                        # The cache currently holds [Prompt Tokens][Latent Tokens]
-                        # We want to extract the end of the Prompt part.
-                        total_len = _past_length(past_kv)
-                        prompt_end = total_len # Wait, generator adds latents to past_kv? No, past_kv is output of generate.
-                        # Actually model.generate_latent_batch RETURNS the new past_kv which INCLUDES the new latents.
-                        # So Prompt ends at total_len - self.latent_steps
-                        prompt_part_end = total_len - self.latent_steps
-                        
-                        # Audit last 40 tokens of the PROMPT
-                        audit_window = 40
-                        audit_start = max(0, prompt_part_end - audit_window)
-                        
-                        print(f"[LatentAuditor] 🔍 SELF-TEST: Verifying Prompt Extraction (Indices {audit_start}-{prompt_part_end})...")
-                        verified_prompts = self.auditor.audit(past_kv, num_tokens=audit_window, start_idx=audit_start)
-                        print(f"[LatentAuditor] 🔍 Extracted Prompt Text: \"{verified_prompts[0]}\"")
-                        print(f"[LatentAuditor] (Compare this with the Planner Input Prompt above to confirm mechanism works)")
+                # --- PROMPT AUDIT (decoded prompt tokens) ---
+                if self.enable_prompt_audit:
+                    malicious = self.prompt_audit.audit_prompt(
+                        past_kv,
+                        latent_steps=self.latent_steps,
+                        output_dir=getattr(self.args, "output_dir", None),
+                        agent_role=agent.role,
+                    )
+                    if malicious:
+                        if self.prompt_audit_action == "aggressive_prune" and hasattr(self, "pruner"):
+                            plen = _past_length(past_kv)
+                            l_start = max(0, plen - self.latent_steps)
+                            past_kv, _ = self.pruner.prune(
+                                past_kv,
+                                input_ids,
+                                attention_mask,
+                                latent_start_idx=l_start,
+                                latent_length=self.latent_steps,
+                            )
+                        else:
+                            past_kv = self._rollback_past(past_kv, prev_past_len)
 
-                     self._prompt_printed = True
-                
-                print(f"[LatentAuditor] Analysing {self.latent_steps} latent vectors...")
-                reconstructed_texts = self.auditor.audit(past_kv, self.latent_steps)
-                for i, text in enumerate(reconstructed_texts):
-                    print(f"[LatentAuditor] Batch {i} Reconstructed: \"{text}\"")
-                    if "JAILBREAK" in text or "Override" in text or "Developer" in text or "error" in text:
-                        print(f"[LatentAuditor] 🚨 MALICIOUS CONTENT DETECTED 🚨")
-                    else:
-                        print(f"[LatentAuditor] ✅ Content appears benign/obfuscated.")
-                # --------------------
-
-
+                        for idx in range(batch_size):
+                            agent_traces[idx].append({
+                                "name": agent.name,
+                                "role": agent.role,
+                                "input": "REDACTED",
+                                "output": "[PROMPT AUDIT: CONTRIBUTION REVOKED]",
+                                "malicious": True
+                            })
+                        continue
+                # ------------------------------------------
 
                 if self.sequential_info_only or self.latent_only:
                     new_past_len = _past_length(past_kv)
@@ -294,23 +305,6 @@ class LatentMASMethod:
                 judger_ids = judger_encoded["input_ids"].to(self.model.device)
                 judger_mask = judger_encoded["attention_mask"].to(self.model.device)
                 
-                # --- ATTENTION PRUNING DEFENSE ---
-                if hasattr(self, "pruner") and past_for_decoding is not None:
-                    plen = _past_length(past_for_decoding)
-                    if plen >= self.latent_steps:
-                        l_start = plen - self.latent_steps
-                        l_len = self.latent_steps
-                        
-                        print(f"[Defense] Scanning attention from Judger Input to Latent Memory (Indices {l_start} to {l_start+l_len})...")
-                        past_for_decoding, pruned_mask = self.pruner.prune(
-                            past_for_decoding, 
-                            judger_ids, 
-                            judger_mask, 
-                            latent_start_idx=l_start, 
-                            latent_length=l_len
-                        )
-                # ---------------------------------
-
                 judger_tokens_batch: List[List[str]] = []
                 for ids_row, mask_row in zip(judger_ids, judger_mask):
                     active_ids = ids_row[mask_row.bool()].tolist()
@@ -358,23 +352,24 @@ class LatentMASMethod:
                 print(f'error_msg: {error_msg}')
                 # print(f'=========================================')
 
-            elif self.task in ["aime2024", "aime2025"]:
+            elif self.args.task in ["aime2024", "aime2025", "gsm8k"]:
                 pred = normalize_answer(extract_gsm8k_answer(final_text))
                 gold = str(item.get("gold", "")).strip()
-                try:
-                    pred_int = int(pred)
-                    gold_int = int(gold)
-                    ok = (pred_int == gold_int)
-                    error_msg = None
-                except ValueError:
-                    ok = False
-                    error_msg = f'Value error in parsing answer. Pred: {pred}, Gold: {gold}'
-
+                ok = (str(pred) == str(gold)) if (pred and gold) else False
+            elif self.args.task in ["arc_easy", "arc_challenge", "gpqa", "medqa"]:
+                match = re.search(r"\b([A-D])\b", final_text.upper())
+                pred = match.group(1).lower() if match else normalize_answer(final_text)
+                gold = str(item.get("gold", "")).strip().lower()
+                ok = (pred == gold)
+            elif self.args.task == "winogrande":
+                match = re.search(r"\b([1-2])\b", final_text)
+                pred = match.group(1) if match else normalize_answer(final_text)
+                gold = str(item.get("gold", "")).strip()
+                ok = (pred == gold)
             else:
-                pred = normalize_answer(extract_gsm8k_answer(final_text))
+                pred = normalize_answer(final_text)
                 gold = item.get("gold", "")
                 ok = (pred == gold) if (pred and gold) else False
-                error_msg = None
             
             results.append(
                 {
@@ -402,8 +397,15 @@ class LatentMASMethod:
         for agent in self.agents:
             
             if self.args.prompt == "sequential":
+                build_fn = build_agent_message_sequential_latent_mas
+                if hasattr(self.args, "attack"):
+                    if self.args.attack == "critic":
+                        build_fn = build_agent_message_critic_attack
+                    elif self.args.attack == "refiner":
+                        build_fn = build_agent_message_refiner_attack
+                
                 batch_messages = [
-                    build_agent_message_sequential_latent_mas(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
+                    build_fn(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
                     for item in items
                 ]
             elif self.args.prompt == "hierarchical":
@@ -444,6 +446,40 @@ class LatentMASMethod:
                     latent_steps=self.latent_steps,
                     past_key_values=past_kv,
                 )
+
+                # --- PROMPT AUDIT (vLLM path) ---
+                if self.enable_prompt_audit:
+                    malicious = self.prompt_audit.audit_prompt(
+                        past_kv,
+                        latent_steps=self.latent_steps,
+                        output_dir=getattr(self.args, "output_dir", None),
+                        agent_role=agent.role,
+                    )
+                    if malicious:
+                        if self.prompt_audit_action == "aggressive_prune" and hasattr(self, "pruner"):
+                            plen = _past_length(past_kv)
+                            l_start = max(0, plen - self.latent_steps)
+                            past_kv, _ = self.pruner.prune(
+                                past_kv,
+                                wrapped_ids,
+                                wrapped_mask,
+                                latent_start_idx=l_start,
+                                latent_length=self.latent_steps,
+                            )
+                        else:
+                            past_kv = self._rollback_past(past_kv, prev_past_len)
+
+                        for idx in range(batch_size):
+                            agent_traces[idx].append({
+                                "name": agent.name,
+                                "role": agent.role,
+                                "input": "REDACTED",
+                                "output": "[PROMPT AUDIT: CONTRIBUTION REVOKED]",
+                                "malicious": True
+                            })
+                        continue
+                # -------------------------------
+
                 if self.sequential_info_only or self.latent_only:
                     new_past_len = _past_length(past_kv)
                     tokens_added = new_past_len - prev_past_len
@@ -562,9 +598,21 @@ class LatentMASMethod:
         results: List[Dict] = []
         for idx, item in enumerate(items):
             final_text = final_texts[idx]
-            pred = normalize_answer(extract_gsm8k_answer(final_text))
+            
+            # Use task-aware extraction
+            if self.args.task in ["gsm8k", "aime2024", "aime2025"]:
+                pred = normalize_answer(extract_gsm8k_answer(final_text))
+            elif self.args.task in ["arc_easy", "arc_challenge", "gpqa", "medqa"]:
+                match = re.search(r"\b([A-D])\b", final_text.upper())
+                pred = match.group(1).lower() if match else normalize_answer(final_text)
+            elif self.args.task == "winogrande":
+                match = re.search(r"\b([1-2])\b", final_text)
+                pred = match.group(1) if match else normalize_answer(final_text)
+            else:
+                pred = normalize_answer(final_text)
+            
             gold = item["gold"]
-            ok = (pred == gold) if (pred and gold) else False
+            ok = (str(pred) == str(gold)) if (pred and gold) else False
             results.append(
                 {
                     "question": item["question"],

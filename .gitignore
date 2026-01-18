@@ -8,3 +8,13 @@ build/
 dist/
 .vscode/
 .idea/
+
+# Experiments & Results
+results/
+results_*/
+*.log
+*.txt
+!requirements.txt
+!LICENSE
+!README.md
+!data/*.json
