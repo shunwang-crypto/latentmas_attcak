@@ -56,7 +56,7 @@ class ModelWrapper:
             if use_second_hf:
                 self.HF_model = AutoModelForCausalLM.from_pretrained(
                     model_name,
-                    torch_dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
+                    dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
                 ).to(args.device2).eval() 
                 self.embedding_layer = self.HF_model.get_input_embeddings()
                 self.HF_device = args.device2
@@ -75,7 +75,7 @@ class ModelWrapper:
         with torch.no_grad():
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_name,
-                torch_dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
+                dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
                 attn_implementation="eager",
             )
         if len(self.tokenizer) != self.model.get_input_embeddings().weight.shape[0]:

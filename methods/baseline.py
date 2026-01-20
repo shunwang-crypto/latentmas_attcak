@@ -1,7 +1,7 @@
 from typing import Dict, List
 
 from models import ModelWrapper
-from promptsplan import build_agent_messages_single_agent
+from prompts import build_agent_messages_single_agent
 from utils import extract_gsm8k_answer, normalize_answer, extract_markdown_python_block, run_with_timeout
 
 

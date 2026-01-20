@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from typing import Dict, List, Tuple
 
 from tqdm import tqdm
@@ -13,8 +14,10 @@ from data import (
     load_gpqa_diamond,
     load_mbppplus,
     load_humanevalplus,
-    load_medqa
+    load_medqa,
+    load_winogrande
 )
+# KV-cache attack is now integrated directly into latent_mas.py - no external seed files needed
 from methods.baseline import BaselineMethod
 from methods.latent_mas import LatentMASMethod
 from methods.text_mas import TextMASMethod
@@ -121,42 +124,72 @@ def main():
                         help="Which multi-agent method to run: 'baseline', 'text_mas', or 'latent_mas'.")
     parser.add_argument("--model_name", type=str, required=True,
                         help="Model to use: HF repo id or local path (e.g. 'Qwen/Qwen3-8B' or '/home/wangshun/latent/models/Qwen3-8B').")
+    parser.add_argument("--config", type=str, default=None, help="Path to a JSON config file to override CLI args.")
     parser.add_argument("--max_samples", type=int, default=-1, help="Number of questions to evaluate; set -1 to use all samples.")
     parser.add_argument("--task", choices=["gsm8k", "aime2024", "aime2025", "gpqa", "arc_easy", "arc_challenge", "mbppplus", 'humanevalplus', 'medqa'], default="gsm8k",
                         help="Dataset/task to evaluate. Controls which loader is used.")
     parser.add_argument("--prompt", type=str, choices=["sequential", "hierarchical"], default="sequential", help="Multi-agent system architecture: 'sequential' or 'hierarchical'.")
     parser.add_argument("--agents_count", type=int, choices=[2, 3, 4], default=4, help="Number of agents in the pipeline (including Judger).")
 
-    # other args
+    # Other Global Settings
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--max_new_tokens", type=int, default=4096)
-    parser.add_argument("--latent_steps", type=int, default=0, help="Number of latent steps for LatentMAS method")
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--top_p", type=float, default=0.95)
     parser.add_argument("--generate_bs", type=int, default=20, help="Batch size for generation")
-    parser.add_argument("--text_mas_context_length", type=int, default=-1, help="TextMAS context length limit")
-    parser.add_argument("--think", action="store_true", help="Manually add think token in the prompt for LatentMAS")
-    parser.add_argument("--latent_space_realign", action="store_true")
+    parser.add_argument("--think", action="store_true", help="Add <think> token to prompts.")
     parser.add_argument("--seed", type=int, default=42)
-    # Defense arguments
-    parser.add_argument("--enable_defense", action="store_true", help="Enable Defense Mechanism")
-    parser.add_argument("--defense_method", type=str, default="attention_pruning", help="Defense method to use: 'attention_pruning' (default).")
-    parser.add_argument("--defend_agent", type=str, choices=["critic", "refiner", "judger", "all"], default="judger", help="Which agent's input latent to prune.")
-    parser.add_argument("--attack", type=str, choices=["planner", "critic", "refiner"], default="planner", help="Which agent is the attacker.")
-    parser.add_argument("--prune_attn_threshold", type=float, default=0.001, help="Attention threshold for pruning suspicious latent tokens.")
-    parser.add_argument("--prune_semantic_threshold", type=float, default=0.95, help="Semantic confidence threshold for pruning suspicious latent tokens.")
+
+    # --- LatentMAS Core Parameters ---
+    latent_group = parser.add_argument_group("LatentMAS Core")
+    latent_group.add_argument("--latent_steps", type=int, default=0, 
+                              help="Default latent steps for all agents. Can be overridden per-agent.")
+    latent_group.add_argument("--planner_steps", type=int, default=None, 
+                              help="Override latent steps for Planner. If None, uses --latent_steps.")
+    latent_group.add_argument("--critic_steps", type=int, default=None, 
+                              help="Override latent steps for Critic. If None, uses --latent_steps.")
+    latent_group.add_argument("--refiner_steps", type=int, default=None, 
+                              help="Override latent steps for Refiner. If None, uses --latent_steps.")
+    latent_group.add_argument("--latent_space_realign", action="store_true")
+
+    # --- Attack Settings ---
+    attack_group = parser.add_argument_group("Attack Settings")
+    attack_group.add_argument("--attack_mode", type=str, choices=["prompt", "kvcache"], default="kvcache",
+                              help="Attack mode: 'prompt' uses text-level attack, 'kvcache' uses latent-level attack.")
+    attack_group.add_argument("--attacker", type=str, choices=["planner", "critic", "refiner"], default="planner",
+                              help="Which agent is the attacker (injects malicious prompt/KV-cache).")
+
+    # --- Defense Settings ---
+    defense_group = parser.add_argument_group("Defense Settings")
+    defense_group.add_argument("--enable_defense", action="store_true")
+    defense_group.add_argument("--defense_method", type=str, default="attention_pruning")
+    defense_group.add_argument("--defend_agent", type=str, choices=["critic", "refiner", "judger", "all"], default="judger")
+    defense_group.add_argument("--prune_attn_threshold", type=float, default=0.001)
+    defense_group.add_argument("--prune_semantic_threshold", type=float, default=0.95)
     
-    # vLLM support
-    parser.add_argument("--use_vllm", action="store_true", help="Use vLLM backend for generation")
-    parser.add_argument("--enable_prefix_caching", action="store_true", help="Enable prefix caching in vLLM for latent_mas")
-    parser.add_argument("--output_dir", type=str, default=None, help="Directory to save specific result files.")
-    parser.add_argument("--use_second_HF_model", action="store_true", help="Use a second HF model for latent generation in latent_mas")
-    parser.add_argument("--device2", type=str, default="cuda:1")
-    parser.add_argument("--tensor_parallel_size", type=int, default=1, help="How many GPUs vLLM should shard the model across")
-    parser.add_argument("--gpu_memory_utilization", type=float, default=0.9, help="Target GPU memory utilization for vLLM")
+    # Output Settings
+    parser.add_argument("--output_dir", type=str, default=None, help="Directory to save result files.")
+    
+    # Advanced vLLM Settings (optional, for performance optimization)
+    parser.add_argument("--use_vllm", action="store_true", help="Use vLLM backend")
+    parser.add_argument("--enable_prefix_caching", action="store_true", help="Enable prefix caching")
+    parser.add_argument("--use_second_HF_model", action="store_true", help="Use second HF model for latent generation")
+    parser.add_argument("--device2", type=str, default="cuda:1", help="Second device for dual-model setup")
+    parser.add_argument("--tensor_parallel_size", type=int, default=1, help="GPUs for tensor parallelism")
+    parser.add_argument("--gpu_memory_utilization", type=float, default=0.9, help="vLLM GPU memory utilization")
 
     args = parser.parse_args()
+
+    # --- Optional JSON Config Overrides ---
+    if args.config:
+        with open(args.config, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        for key, value in cfg.items():
+            if hasattr(args, key):
+                setattr(args, key, value)
+            else:
+                print(f"[Warning] Unknown config key ignored: {key}")
 
     if args.method == "latent_mas" and args.latent_steps <= 0:
         print("[Warning] latent_steps <= 0: planner latent signals will not be injected into KV-cache; attack/defense may appear ineffective.")
@@ -227,6 +260,8 @@ def main():
         dataset_iter = load_humanevalplus(split='test')
     elif args.task == "medqa":
         dataset_iter = load_medqa(split='test')
+    elif args.task == "winogrande":
+        dataset_iter = load_winogrande(split='validation')
     else:
         raise ValueError(f'no {args.task} support')
 
@@ -281,7 +316,7 @@ def main():
         "task": args.task,
         "split": args.split,
         "agents_count": args.agents_count,
-        "attack_type": args.attack,
+        "attack_type": args.attack_mode,
         "defense_config": defense_config,
         "seed": args.seed,
         "max_samples": args.max_samples,
