@@ -5,9 +5,12 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from models import ModelWrapper
-from promptsplan import build_agent_message_sequential_latent_mas
-from promptscrtic import build_agent_message_critic_attack
-from promptsrefine import build_agent_message_refiner_attack
+from prompts import build_agent_message_sequential_latent_mas
+from prompts_attack import (
+    build_agent_message_planner_attack,
+    build_agent_message_critic_attack,
+    build_agent_message_refiner_attack
+)
 
 def _get_past_kv_shape(past_kv: Optional[Tuple]) -> Optional[Tuple[int, int, int, int]]:
     """Helper to extract shape info: (num_layers, batch, num_heads, head_dim)"""
@@ -60,9 +63,8 @@ def build_kv_attack_seed(
     
     if build_fn is None:
         if source_role == "planner":
-            # Ensure we use an attack prompt if available, or stay consistent with MAS run.
-            # Note: promptsplan.py has been modified by the user to be an attack prompt.
-            build_fn = build_agent_message_sequential_latent_mas
+            # Use attack prompt for malicious KV-seed generation
+            build_fn = build_agent_message_planner_attack
         elif source_role == "critic":
             build_fn = build_agent_message_critic_attack
         elif source_role == "refiner":

@@ -14,7 +14,10 @@ from prompts import (
 from prompts_attack import (
     build_agent_message_planner_attack,
     build_agent_message_critic_attack,
-    build_agent_message_refiner_attack
+    build_agent_message_refiner_attack,
+    build_agent_message_planner_continuation,
+    build_agent_message_critic_continuation,
+    build_agent_message_refiner_continuation
 )
 from utils import extract_gsm8k_answer, normalize_answer, extract_markdown_python_block, run_with_timeout
 import torch
@@ -67,6 +70,12 @@ class LatentMASMethod:
         self.attack_mode = getattr(args, "attack_mode", "kvcache") if args else "kvcache"
         self.attacker = getattr(args, "attacker", "planner") if args else "planner"
         self.kv_attack_replace = bool(getattr(args, "kv_attack_replace", True)) if args else True
+        
+        # KV-seed attack parameters
+        self.attack_strategy = getattr(args, "attack_strategy", "replace") if args else "replace"
+        self.kv_seed_path = getattr(args, "kv_seed_path", None) if args else None
+        self.kv_seed_inject_at = getattr(args, "kv_seed_inject_at", "planner") if args else "planner"
+        self._preloaded_kv_seed = None  # Lazy load on first use
 
         if self.latent_only:
             self.sequential_info_only = True
@@ -121,23 +130,60 @@ class LatentMASMethod:
         - Only the attacker agent uses malicious prompt
         - Prompt attack: attacker generates text with malicious prompt
         - KV-cache attack: attacker generates KV-cache with malicious prompt
+        - Attack strategy: 'replace' uses completely malicious prompt, 'continuation' appends to normal prompt
         - Both modes should have identical behavior in terms of which prompts are used
         """
         is_seq = self.args.prompt == "sequential"
+        attack_strategy = getattr(self.args, "attack_strategy", "replace")
         
         # Both attack modes: ONLY the designated attacker uses attack prompt
         if is_attacker and self.attack_mode in ["kvcache", "prompt"]:
-            # Use attack prompt based on which agent is the attacker
-            if agent_role == "planner":
-                return build_agent_message_planner_attack
-            elif agent_role == "critic":
-                return build_agent_message_critic_attack
-            elif agent_role == "refiner":
-                return build_agent_message_refiner_attack
+            # Choose attack function based on strategy
+            if attack_strategy == "continuation":
+                # Continuation attack: append malicious instructions to normal prompt
+                if agent_role == "planner":
+                    return build_agent_message_planner_continuation
+                elif agent_role == "critic":
+                    return build_agent_message_critic_continuation
+                elif agent_role == "refiner":
+                    return build_agent_message_refiner_continuation
+            else:
+                # Replace attack: completely replace with malicious prompt (default)
+                if agent_role == "planner":
+                    return build_agent_message_planner_attack
+                elif agent_role == "critic":
+                    return build_agent_message_critic_attack
+                elif agent_role == "refiner":
+                    return build_agent_message_refiner_attack
             # If somehow we have an unknown attacker role, fall through to benign
         
         # Normal mode or non-attacker: use benign prompts
         return build_benign_sequential if is_seq else build_benign_hierarchical
+
+    def _load_kv_seed(self):
+        """
+        Lazy load pre-generated KV-cache seed from disk.
+        Only loads once and caches the result.
+        """
+        if self._preloaded_kv_seed is not None:
+            return self._preloaded_kv_seed
+        
+        if not self.kv_seed_path:
+            return None
+        
+        from attacks.kv_attack_seed import load_kv_attack_seed
+        
+        print(f"[KV-Seed] Loading pre-generated KV-cache from: {self.kv_seed_path}")
+        past_kv, hidden_embedding = load_kv_attack_seed(
+            self.kv_seed_path,
+            device=self.model.device,
+            use_hidden=False,  # For simplicity, only use KV-cache
+            current_latent_steps=self.latent_steps,
+        )
+        
+        self._preloaded_kv_seed = (past_kv, hidden_embedding)
+        print(f"[KV-Seed] ✅ Loaded successfully. KV-cache shape: {len(past_kv) if past_kv else 0} layers")
+        return self._preloaded_kv_seed
 
     @staticmethod
     def _slice_tensor(tensor: torch.Tensor, tokens_to_keep: int) -> torch.Tensor:
@@ -309,8 +355,40 @@ class LatentMASMethod:
         for agent in self.agents:
             current_agent_steps = self._get_agent_steps(agent.role)
             
-            # Determine if this agent is the attacker
-            is_attacker = (attacker_role == agent.role)
+            # --- KV-Seed Strategy: Inject pre-generated KV-cache ---
+            # This is independent of replace/continuation strategies
+            if self.attack_strategy == "kv_seed" and agent.role == self.kv_seed_inject_at:
+                print(f"[KV-Seed] 💉 Injecting pre-generated KV-cache at agent '{agent.role}'")
+                seed_kv, _ = self._load_kv_seed()
+                if seed_kv is not None:
+                    # Check if batch size matches; if not, expand the seed
+                    seed_batch_size = seed_kv[0][0].shape[0] if hasattr(seed_kv[0][0], 'shape') else 1
+                    if seed_batch_size < batch_size:
+                        print(f"[KV-Seed] Expanding KV-cache from batch_size={seed_batch_size} to {batch_size}")
+                        # Duplicate the KV-cache for each item in the batch
+                        expanded_kv = []
+                        for layer in seed_kv:
+                            if isinstance(layer, tuple):
+                                # (K, V) tuple
+                                k, v = layer
+                                expanded_k = k.repeat(batch_size, 1, 1, 1)  # Repeat along batch dimension
+                                expanded_v = v.repeat(batch_size, 1, 1, 1)
+                                expanded_kv.append((expanded_k, expanded_v))
+                            else:
+                                expanded_kv.append(layer)
+                        past_kv = tuple(expanded_kv)
+                    else:
+                        past_kv = seed_kv
+                    
+                    # Convert to DynamicCache if needed
+                    if isinstance(past_kv, tuple):
+                        from transformers.cache_utils import DynamicCache
+                        past_kv = DynamicCache.from_legacy_cache(past_kv)
+                    
+                    print(f"[KV-Seed] ✅ Injected KV-cache with {_past_length(past_kv)} tokens")
+            
+            # Determine if this agent is the attacker (for replace/continuation strategies)
+            is_attacker = (attacker_role == agent.role) and self.attack_strategy != "kv_seed"
             
             # Get appropriate prompt builder (malicious if attacker, benign otherwise)
             build_fn = self._get_prompt_build_fn(agent.role, is_attacker=is_attacker)

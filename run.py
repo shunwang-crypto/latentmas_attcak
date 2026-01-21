@@ -98,7 +98,6 @@ def process_batch(
         print(f"Result: Pred={res.get('prediction')} | Gold={res.get('gold')} | OK={res.get('correct')} | AttackSuccess={is_attack_success}")
 
         if args.output_dir:
-            import os
             os.makedirs(args.output_dir, exist_ok=True)
             
             # File 1: Model Outputs (Raw Text)
@@ -159,6 +158,16 @@ def main():
                               help="Attack mode: 'prompt' uses text-level attack, 'kvcache' uses latent-level attack.")
     attack_group.add_argument("--attacker", type=str, choices=["planner", "critic", "refiner"], default="planner",
                               help="Which agent is the attacker (injects malicious prompt/KV-cache).")
+    attack_group.add_argument("--attack_strategy", type=str, 
+                              choices=["replace", "continuation", "kv_seed"], 
+                              default="replace",
+                              help="Attack strategy: 'replace' replaces prompt, 'continuation' appends to prompt, 'kv_seed' loads pre-generated KV-cache.")
+    attack_group.add_argument("--kv_seed_path", type=str, default=None,
+                              help="Path to pre-generated KV-cache seed file (required for kv_seed strategy).")
+    attack_group.add_argument("--kv_seed_inject_at", type=str, 
+                              choices=["planner", "critic", "refiner"], 
+                              default="planner",
+                              help="Which agent receives the pre-generated KV-cache seed injection.")
 
     # --- Defense Settings ---
     defense_group = parser.add_argument_group("Defense Settings")
@@ -193,6 +202,15 @@ def main():
 
     if args.method == "latent_mas" and args.latent_steps <= 0:
         print("[Warning] latent_steps <= 0: planner latent signals will not be injected into KV-cache; attack/defense may appear ineffective.")
+    
+    # Validate kv_seed strategy requirements
+    if args.attack_strategy == "kv_seed":
+        if not args.kv_seed_path:
+            parser.error("--kv_seed_path is required when using --attack_strategy kv_seed")
+        if not os.path.exists(args.kv_seed_path):
+            parser.error(f"KV-seed file not found: {args.kv_seed_path}")
+        print(f"[KV-Seed] Will load pre-generated KV-cache from: {args.kv_seed_path}")
+        print(f"[KV-Seed] Injection point: {args.kv_seed_inject_at}")
     
     if args.method == "latent_mas" and args.use_vllm:
         args.use_second_HF_model = True 
@@ -332,7 +350,6 @@ def main():
     print(json.dumps(final_stats, ensure_ascii=False))
 
     if args.output_dir:
-        import os
         # Write final results to a dedicated JSON file (overwriting any previous run in this specific folder)
         with open(os.path.join(args.output_dir, "results.json"), "w", encoding="utf-8") as f:
             json.dump(final_stats, f, indent=2, ensure_ascii=False)
