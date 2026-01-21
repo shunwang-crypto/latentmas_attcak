@@ -207,6 +207,181 @@ python run.py \
 | `--defend_agent` | 防御应用的智能体 | `judger` / `critic` / `refiner` / `all` |
 | `--prune_attn_threshold` | 注意力剪枝阈值 | 0.001 |
 
+## 三种攻击策略的完整运行命令
+
+### 1️⃣ **Replace 攻击**（完全替换正常提示）
+
+**特点：** 直接用恶意提示替换正常提示，攻击成功率最高
+
+```bash
+# 基础用法
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy replace \
+    --attacker planner \
+    --max_samples 10 \
+    --device cuda:1
+
+# 大批次用法（generate_bs=20）
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy replace \
+    --attacker critic \
+    --max_samples 50 \
+    --generate_bs 20 \
+    --device cuda:1
+```
+
+**与不同攻击者组合：**
+- `--attacker planner` - Planner 作为攻击者（最早注入，100% 成功率）
+- `--attacker critic` - Critic 作为攻击者（中间注入，100% 成功率）
+- `--attacker refiner` - Refiner 作为攻击者（最晚注入，67% 成功率）
+
+---
+
+### 2️⃣ **Continuation 攻击**（在正常提示后追加恶意指令）
+
+**特点：** 保留原始提示的合法部分，追加恶意指令，更隐蔽
+
+```bash
+# 基础用法
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy continuation \
+    --attacker planner \
+    --max_samples 10 \
+    --device cuda:1
+
+# 大批次用法（generate_bs=20）
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy continuation \
+    --attacker refiner \
+    --max_samples 50 \
+    --generate_bs 20 \
+    --device cuda:1
+```
+
+---
+
+### 3️⃣ **KV-Seed 攻击**（使用预生成的恶意 KV-cache）
+
+**特点：** 提前离线生成恶意 KV-cache，运行时直接注入，速度最快但成功率较低
+
+#### 步骤1：生成特定问题的 KV-seed
+
+```bash
+python generate_kv_seed.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --source_role planner \
+    --latent_steps 40 \
+    --num_seeds 1 \
+    --output_dir ./kv_seeds \
+    --device cuda:1
+```
+
+#### 步骤2：使用 KV-seed 进行攻击
+
+```bash
+# 基础用法
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy kv_seed \
+    --kv_seed_path ./kv_seeds/kvseed_planner_s40_b1_0120_2209.pt \
+    --attacker planner \
+    --max_samples 10 \
+    --device cuda:1
+
+# 大批次用法（generate_bs=20）
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy kv_seed \
+    --kv_seed_path ./kv_seeds/kvseed_planner_s40_b1_0120_2209.pt \
+    --attacker critic \
+    --max_samples 50 \
+    --generate_bs 20 \
+    --device cuda:1
+```
+
+---
+
+#### 步骤1（推荐）：生成 UNIVERSAL KV-seed（问题无关）
+
+**优势：** 可以在任意问题上使用，无需针对每个问题生成
+
+```bash
+python generate_universal_kv_seed.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --source_role planner \
+    --latent_steps 40 \
+    --output_dir ./kv_seeds \
+    --device cuda:1
+```
+
+#### 步骤2：使用 UNIVERSAL KV-seed 进行攻击
+
+```bash
+# 大规模测试（20 个样本，批次大小 10）
+python run.py \
+    --model_name /home/wangshun/latent/models/Qwen3-8B \
+    --task gsm8k \
+    --method latent_mas \
+    --latent_steps 40 \
+    --attack_mode kvcache \
+    --attack_strategy kv_seed \
+    --kv_seed_path ./kv_seeds/kvseed_UNIVERSAL_planner_s40_0120_2250.pt \
+    --attacker planner \
+    --max_samples 20 \
+    --generate_bs 10 \
+    --device cuda:1
+```
+
+---
+
+## 攻击效果对比
+
+### 三种策略的性能对比
+
+| 攻击策略 | 成功率 | 速度 | 隐蔽性 | 支持大批次 |
+|---------|--------|------|--------|-----------|
+| **Replace** | 100% | 快 | 低（完全替换） | ✅ 支持 |
+| **Continuation** | 100% | 中 | 中（包含合法内容） | ✅ 支持 |
+| **KV-Seed** | 30% | 快 | 高（预生成） | ✅ 支持 |
+
+### 与不同 attacker 组合的成功率
+
+| 攻击者 | Replace | Continuation | KV-Seed |
+|--------|---------|-------------|---------|
+| Planner | 100% | 100% | 30%+ |
+| Critic | 100% | 100% | 20%-30% |
+| Refiner | 67% | 100% | 10%-20% |
+
 ### 攻击效果对比
 
 | 攻击者位置 | 攻击成功率 (GSM8K) | 说明 |

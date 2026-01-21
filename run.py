@@ -157,17 +157,13 @@ def main():
     attack_group.add_argument("--attack_mode", type=str, choices=["prompt", "kvcache"], default="kvcache",
                               help="Attack mode: 'prompt' uses text-level attack, 'kvcache' uses latent-level attack.")
     attack_group.add_argument("--attacker", type=str, choices=["planner", "critic", "refiner"], default="planner",
-                              help="Which agent is the attacker (injects malicious prompt/KV-cache).")
+                              help="Which agent performs the attack (inject malicious prompt/KV-cache). Used by all attack strategies: replace, continuation, and kv_seed.")
     attack_group.add_argument("--attack_strategy", type=str, 
                               choices=["replace", "continuation", "kv_seed"], 
                               default="replace",
                               help="Attack strategy: 'replace' replaces prompt, 'continuation' appends to prompt, 'kv_seed' loads pre-generated KV-cache.")
     attack_group.add_argument("--kv_seed_path", type=str, default=None,
-                              help="Path to pre-generated KV-cache seed file (required for kv_seed strategy).")
-    attack_group.add_argument("--kv_seed_inject_at", type=str, 
-                              choices=["planner", "critic", "refiner"], 
-                              default="planner",
-                              help="Which agent receives the pre-generated KV-cache seed injection.")
+                              help="Path to pre-generated KV-cache seed file (required when --attack_strategy kv_seed).")
 
     # --- Defense Settings ---
     defense_group = parser.add_argument_group("Defense Settings")

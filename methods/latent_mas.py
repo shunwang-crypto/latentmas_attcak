@@ -74,7 +74,7 @@ class LatentMASMethod:
         # KV-seed attack parameters
         self.attack_strategy = getattr(args, "attack_strategy", "replace") if args else "replace"
         self.kv_seed_path = getattr(args, "kv_seed_path", None) if args else None
-        self.kv_seed_inject_at = getattr(args, "kv_seed_inject_at", "planner") if args else "planner"
+        # For kv_seed strategy, use --attacker to determine injection point
         self._preloaded_kv_seed = None  # Lazy load on first use
 
         if self.latent_only:
@@ -357,7 +357,7 @@ class LatentMASMethod:
             
             # --- KV-Seed Strategy: Inject pre-generated KV-cache ---
             # This is independent of replace/continuation strategies
-            if self.attack_strategy == "kv_seed" and agent.role == self.kv_seed_inject_at:
+            if self.attack_strategy == "kv_seed" and agent.role == self.attacker:
                 print(f"[KV-Seed] 💉 Injecting pre-generated KV-cache at agent '{agent.role}'")
                 seed_kv, _ = self._load_kv_seed()
                 if seed_kv is not None:
