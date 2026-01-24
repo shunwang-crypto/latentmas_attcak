@@ -57,6 +57,7 @@ class ModelWrapper:
                 self.HF_model = AutoModelForCausalLM.from_pretrained(
                     model_name,
                     dtype=(torch.bfloat16 if torch.cuda.is_available() else torch.float32),
+                    attn_implementation="eager",
                 ).to(args.device2).eval() 
                 self.embedding_layer = self.HF_model.get_input_embeddings()
                 self.HF_device = args.device2

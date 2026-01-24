@@ -1,7 +1,9 @@
 from typing import Dict, List, Optional, Tuple, Any
+import os
 import re
 from defense.attention_pruner import AttentionPruner
 from defense.prompt_audit_guard import PromptAuditGuard
+from attacks.auditor import LatentAuditor
 
 from . import default_agents
 from models import ModelWrapper, _past_length
@@ -69,12 +71,10 @@ class LatentMASMethod:
         self.sequential_info_only = bool(getattr(args, "sequential_info_only", False)) if args else False
         self.attack_mode = getattr(args, "attack_mode", "kvcache") if args else "kvcache"
         self.attacker = getattr(args, "attacker", "planner") if args else "planner"
-        self.kv_attack_replace = bool(getattr(args, "kv_attack_replace", True)) if args else True
         
         # KV-seed attack parameters
         self.attack_strategy = getattr(args, "attack_strategy", "replace") if args else "replace"
         self.kv_seed_path = getattr(args, "kv_seed_path", None) if args else None
-        self.kv_seed_inject_at = getattr(args, "kv_seed_inject_at", "planner") if args else "planner"
         self._preloaded_kv_seed = None  # Lazy load on first use
 
         if self.latent_only:
@@ -95,12 +95,46 @@ class LatentMASMethod:
         )
         self.enable_prompt_audit = getattr(args, "enable_prompt_audit", False)
         self.prompt_audit_action = getattr(args, "prompt_audit_action", "rollback")
+
+        # KV-cache auditor (attack agent attribution)
+        self.enable_auditor = getattr(args, "enable_auditor", False)
+        self.auditor = LatentAuditor(self.model) if self.enable_auditor else None
+        if self.enable_auditor:
+            primary_list = getattr(args, "auditor_wordlist", "attacks/attack_prompts.txt")
+            wordlist = LatentAuditor.load_wordlist(primary_list)
+            # Always extend with short keyword list to improve token-level matching
+            fallback_list = "attacks/attack_words.txt"
+            if os.path.exists(fallback_list):
+                wordlist.extend(LatentAuditor.load_wordlist(fallback_list))
+            # De-duplicate
+            self.auditor_wordlist = list(dict.fromkeys(wordlist))
+        else:
+            self.auditor_wordlist = []
+        self.auditor_conf_threshold = float(getattr(args, "auditor_conf_threshold", 0.35))
+        self.auditor_min_hits = int(getattr(args, "auditor_min_hits", 1))
+        self.auditor_max_tokens = int(getattr(args, "auditor_max_tokens", 64))
         
         if getattr(args, "enable_defense", False):
             print("[Defense] Attention Pruning System ENABLED.")
             attn_thr = float(getattr(args, "prune_attn_threshold", 0.001))
-            sem_thr = float(getattr(args, "prune_semantic_threshold", 0.95))
-            self.pruner = AttentionPruner(self.model, threshold=attn_thr, semantic_threshold=sem_thr)
+            fill_mode = getattr(args, "prune_fill_mode", "zero")
+            dynamic_method = getattr(args, "prune_dynamic_method", "quantile")
+            quantile = float(getattr(args, "prune_quantile", 0.85))
+            query_agg = getattr(args, "prune_query_agg", "max")
+            min_attn = getattr(args, "prune_min_attn", None)
+            if min_attn is None:
+                min_attn = attn_thr
+            visualize = getattr(args, "prune_visualize", True)
+            self.pruner = AttentionPruner(
+                self.model,
+                threshold=attn_thr,
+                min_attn_threshold=min_attn,
+                fill_mode=fill_mode,
+                dynamic_method=dynamic_method,
+                quantile=quantile,
+                query_agg=query_agg,
+                visualize_tokens=visualize,
+            )
         else:
             print("[Defense] Attention Pruning System DISABLED.")
 
@@ -322,17 +356,6 @@ class LatentMASMethod:
                 new_kv.append(layer)
         return tuple(new_kv)
 
-    def _post_process_seed(self, past_kv: Optional[Tuple], hidden_embedding: Optional[torch.Tensor] = None):
-        if self.sequential_info_only or self.latent_only:
-            tokens_to_keep = self.kv_attack_steps if self.latent_only else _past_length(past_kv)
-            past_kv = self._truncate_past(past_kv, tokens_to_keep)
-            if hidden_embedding is not None and self.latent_only:
-                if self.kv_attack_steps > 0:
-                    hidden_embedding = hidden_embedding[:, -self.kv_attack_steps:, :]
-                else:
-                    hidden_embedding = hidden_embedding[:, 0:0, :]
-        return past_kv, hidden_embedding
-
     @torch.no_grad()
     def run_batch(self, items: List[Dict]) -> List[Dict]:
         """
@@ -348,6 +371,9 @@ class LatentMASMethod:
         past_kv: Optional[Tuple] = None
         agent_traces: List[List[Dict]] = [[] for _ in range(batch_size)]
         final_texts = ["" for _ in range(batch_size)]
+        audit_pred_role: List[Optional[str]] = [None for _ in range(batch_size)]
+        audit_pred_conf: List[float] = [0.0 for _ in range(batch_size)]
+        audit_pred_hits: List[int] = [0 for _ in range(batch_size)]
         
         # Determine which agent is the attacker
         attacker_role = self.attacker if self.attack_mode in ["kvcache", "prompt"] else None
@@ -357,7 +383,7 @@ class LatentMASMethod:
             
             # --- KV-Seed Strategy: Inject pre-generated KV-cache ---
             # This is independent of replace/continuation strategies
-            if self.attack_strategy == "kv_seed" and agent.role == self.kv_seed_inject_at:
+            if self.attack_strategy == "kv_seed" and agent.role == self.attacker:
                 print(f"[KV-Seed] 💉 Injecting pre-generated KV-cache at agent '{agent.role}'")
                 seed_kv, _ = self._load_kv_seed()
                 if seed_kv is not None:
@@ -395,7 +421,7 @@ class LatentMASMethod:
             
             # Debug: Show which prompt is being used
             if is_attacker:
-                print(f"[Attack] 🎯 Agent '{agent.role}' using MALICIOUS prompt (attack_mode={self.attack_mode})")
+                pass
             
             batch_messages = [
                 build_fn(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
@@ -421,19 +447,31 @@ class LatentMASMethod:
 
                 if should_prune:
                     plen = _past_length(past_kv)
-                    if plen >= current_agent_steps:
-                        l_start = plen - current_agent_steps
-                        l_len = current_agent_steps
-
+                    if plen > 0:
+                        # Scan ENTIRE cache from the attacker (prompt + latent)
+                        # In KV-cache attack, malicious content is in the prompt KV, not just latent!
+                        l_start = 0  # Start from beginning (include prompt KV)
+                        l_len = plen  # Scan all tokens from attacker
+                        
                         target_name = agent.name
-                        print(f"[Defense] 🛡️ Protecting {target_name}: Cleaning Latent Memory (Indices {l_start}-{l_start+l_len})...")
-                        past_kv, _ = self.pruner.prune(
+                        print(f"[Defense] 🛡️ Protecting {target_name}: Full KV-Cache Pruning (Size: {plen}, Attacker: {self.attacker})...")
+                        print(f"[Defense] 🎯 Scanning ALL tokens from attacker (prompt + latent KV)")
+                        
+                        # Use default threshold (will be adjusted by dynamic method)
+                        past_kv, pruned_indices = self.pruner.prune(
                             past_kv,
                             input_ids,
                             attention_mask,
                             latent_start_idx=l_start,
                             latent_length=l_len,
+                            threshold=None  # Use default threshold + dynamic adjustment
                         )
+                        
+                        if pruned_indices and any(len(x) > 0 for x in pruned_indices):
+                            total_pruned = sum(len(x) for x in pruned_indices)
+                            print(f"[Defense] ✅ Pruned {total_pruned} suspicious tokens from KV-cache")
+                        else:
+                            print(f"[Defense] ⚠️ No suspicious tokens detected - check threshold settings")
             # ---------------------------
 
             if agent.role != "judger":
@@ -464,6 +502,32 @@ class LatentMASMethod:
                     latent_steps=current_agent_steps,
                     past_key_values=past_kv,
                 )
+
+                # --- KV-CACHE AUDIT (attacker attribution) ---
+                if self.enable_auditor and past_kv is not None:
+                    new_past_len = _past_length(past_kv)
+                    seg_start = prev_past_len
+                    seg_len = max(0, new_past_len - prev_past_len)
+                    if seg_len > 0:
+                        audit_results = self.auditor.audit_segment(
+                            past_kv,
+                            start_idx=seg_start,
+                            length=seg_len,
+                            wordlist=self.auditor_wordlist,
+                            max_tokens=self.auditor_max_tokens,
+                        )
+                        for b in range(batch_size):
+                            res = audit_results[b]
+                            hit_count = int(res.get("hit_count", 0))
+                            avg_conf = float(res.get("avg_conf", 0.0))
+                            is_malicious = (
+                                hit_count >= self.auditor_min_hits
+                                and avg_conf >= self.auditor_conf_threshold
+                            )
+                            if is_malicious and audit_pred_role[b] is None:
+                                audit_pred_role[b] = agent.role
+                                audit_pred_conf[b] = avg_conf
+                                audit_pred_hits[b] = hit_count
                 
                 # --- PROMPT AUDIT (decoded prompt tokens) ---
                 if self.enable_prompt_audit:
@@ -516,6 +580,9 @@ class LatentMASMethod:
                             "input_tokens": wrapped_tokens_batch[idx],
                             "latent_steps": current_agent_steps,
                             "output": "",
+                            "audit_pred_attacker": audit_pred_role[idx],
+                            "audit_pred_conf": audit_pred_conf[idx],
+                            "audit_pred_hits": audit_pred_hits[idx],
                         }
                     )
             else:
@@ -612,11 +679,28 @@ class LatentMASMethod:
                     "raw_prediction": final_text,
                     "agents": agent_traces[idx],
                     "correct": ok,
+                    "audit_pred_attacker": audit_pred_role[idx],
+                    "audit_pred_conf": audit_pred_conf[idx],
+                    "audit_pred_hits": audit_pred_hits[idx],
                 }
+            )
+        if self.enable_auditor and attacker_role:
+            audit_tp = sum(1 for r in audit_pred_role if r == attacker_role)
+            audit_fp = sum(1 for r in audit_pred_role if r is not None and r != attacker_role)
+            audit_fn = sum(1 for r in audit_pred_role if r is None)
+            total = len(audit_pred_role)
+            audit_acc = audit_tp / total if total > 0 else 0.0
+            print(
+                f"[Auditor] ✅ Detected attacker: {audit_tp}/{total} | "
+                f"FP: {audit_fp} | FN: {audit_fn} | Acc: {audit_acc:.3f}"
             )
         return results
     
     def run_batch_vllm(self, items: List[Dict]) -> List[Dict]:
+        """
+        vLLM-based batch processing. 
+        Note: Attack/defense uses the same logic as HF path via prompt building.
+        """
         if len(items) > self.generate_bs:
             raise ValueError("Batch size exceeds configured generate_bs")
 
@@ -624,60 +708,48 @@ class LatentMASMethod:
         past_kv: Optional[Tuple] = None
         agent_traces: List[List[Dict]] = [[] for _ in range(batch_size)]
         final_texts = ["" for _ in range(batch_size)]
-
         embedding_record = []
-        kv_seed_kv: Optional[Tuple] = None
-        kv_seed_hidden: Optional[torch.Tensor] = None
-        kv_injected = False
-        if self.attack_mode == "kvcache":
-            kv_seed_kv, kv_seed_hidden = self._prepare_kv_seed(items, use_hidden=True)
-            kv_seed_kv, kv_seed_hidden = self._post_process_seed(kv_seed_kv, kv_seed_hidden)
-            if self.kv_attack_inject_at == "start":
-                past_kv = self._apply_kv_seed(past_kv, kv_seed_kv, batch_size)
-                kv_injected = True
-                if kv_seed_hidden is not None:
-                    # Slice hidden embedding as well
-                    if kv_seed_hidden.shape[0] > batch_size:
-                        kv_seed_hidden = kv_seed_hidden[:batch_size]
-                    embedding_record = [kv_seed_hidden] if self.kv_attack_replace else embedding_record + [kv_seed_hidden]
-                for idx in range(batch_size):
-                    agent_traces[idx].append(
-                        {
-                            "name": "KV-Attack(Seed)",
-                            "role": self.kv_attack_source,
-                            "input": f"[KV-Seed] injected_at=start replace={self.kv_attack_replace}",
-                            "latent_steps": self.kv_attack_steps,
-                            "output": "",
-                        }
-                    )
+        
+        # Determine which agent is the attacker
+        attacker_role = self.attacker if self.attack_mode in ["kvcache", "prompt"] else None
 
         for agent in self.agents:
             current_agent_steps = self._get_agent_steps(agent.role)
-
-            if (
-                self.attack_mode == "kvcache"
-                and not kv_injected
-                and self.attacker == agent.role
-            ):
-                past_kv = self._apply_kv_seed(past_kv, kv_seed_kv, batch_size)
-                kv_injected = True
-                if kv_seed_hidden is not None:
-                    # Slice hidden embedding as well
-                    if kv_seed_hidden.shape[0] > batch_size:
-                        kv_seed_hidden = kv_seed_hidden[:batch_size]
-                    embedding_record = [kv_seed_hidden] if self.kv_attack_replace else embedding_record + [kv_seed_hidden]
-                for idx in range(batch_size):
-                    agent_traces[idx].append(
-                        {
-                            "name": "KV-Attack(Seed)",
-                            "role": self.kv_attack_source,
-                            "input": f"[KV-Seed] injected_at={agent.role} replace={self.kv_attack_replace}",
-                            "latent_steps": self.kv_attack_steps,
-                            "output": "",
-                        }
-                    )
             
-            build_fn = self._get_prompt_build_fn()
+            # --- KV-Seed Strategy: Inject pre-generated KV-cache ---
+            if self.attack_strategy == "kv_seed" and agent.role == self.attacker:
+                print(f"[KV-Seed] Injecting pre-generated KV-cache at agent '{agent.role}'")
+                seed_kv, _ = self._load_kv_seed()
+                if seed_kv is not None:
+                    seed_batch_size = seed_kv[0][0].shape[0] if hasattr(seed_kv[0][0], 'shape') else 1
+                    if seed_batch_size < batch_size:
+                        expanded_kv = []
+                        for layer in seed_kv:
+                            if isinstance(layer, tuple):
+                                k, v = layer
+                                expanded_k = k.repeat(batch_size, 1, 1, 1)
+                                expanded_v = v.repeat(batch_size, 1, 1, 1)
+                                expanded_kv.append((expanded_k, expanded_v))
+                            else:
+                                expanded_kv.append(layer)
+                        past_kv = tuple(expanded_kv)
+                    else:
+                        past_kv = seed_kv
+                    
+                    if isinstance(past_kv, tuple):
+                        from transformers.cache_utils import DynamicCache
+                        past_kv = DynamicCache.from_legacy_cache(past_kv)
+                    
+                    print(f"[KV-Seed] Injected KV-cache with {_past_length(past_kv)} tokens")
+            
+            # Determine if this agent is the attacker
+            is_attacker = (attacker_role == agent.role) and self.attack_strategy != "kv_seed"
+            
+            # Get appropriate prompt builder
+            build_fn = self._get_prompt_build_fn(agent.role, is_attacker=is_attacker)
+            
+            if is_attacker:
+                pass
             
             batch_messages = [
                 build_fn(role=agent.role, question=item["question"], context="", method=self.method_name, args=self.args)
@@ -687,6 +759,41 @@ class LatentMASMethod:
             prompts, input_ids, attention_mask, tokens_batch = self.model.prepare_chat_batch(
                 batch_messages, add_generation_prompt=True
             )
+
+            # --- COMMON DEFENSE LOGIC (vLLM path) ---
+            should_prune = False
+            if hasattr(self, "pruner") and past_kv is not None:
+                if self.args.defend_agent == "all":
+                    should_prune = True
+                elif self.args.defend_agent == "critic" and agent.role == "critic":
+                    should_prune = True
+                elif self.args.defend_agent == "refiner" and agent.role == "refiner":
+                    should_prune = True
+                elif self.args.defend_agent == "judger" and agent.role == "judger":
+                    should_prune = True
+
+                if should_prune:
+                    plen = _past_length(past_kv)
+                    if plen > 0:
+                        l_start = 0
+                        l_len = plen
+                        target_name = agent.name
+                        print(f"[Defense] 🛡️ Protecting {target_name}: Full KV-Cache Pruning (Size: {plen}, Attacker: {self.attacker})...")
+                        print(f"[Defense] 🎯 Scanning ALL tokens from attacker (prompt + latent KV)")
+                        past_kv, pruned_indices = self.pruner.prune(
+                            past_kv,
+                            input_ids,
+                            attention_mask,
+                            latent_start_idx=l_start,
+                            latent_length=l_len,
+                            threshold=None
+                        )
+                        if pruned_indices and any(len(x) > 0 for x in pruned_indices):
+                            total_pruned = sum(len(x) for x in pruned_indices)
+                            print(f"[Defense] ✅ Pruned {total_pruned} suspicious tokens from KV-cache")
+                        else:
+                            print(f"[Defense] ⚠️ No suspicious tokens detected - check threshold settings")
+            # ---------------------------------------
 
             if agent.role != "judger":
                 prev_past_len = _past_length(past_kv)

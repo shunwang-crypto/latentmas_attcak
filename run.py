@@ -156,18 +156,14 @@ def main():
     attack_group = parser.add_argument_group("Attack Settings")
     attack_group.add_argument("--attack_mode", type=str, choices=["prompt", "kvcache"], default="kvcache",
                               help="Attack mode: 'prompt' uses text-level attack, 'kvcache' uses latent-level attack.")
-    attack_group.add_argument("--attacker", type=str, choices=["planner", "critic", "refiner"], default="planner",
-                              help="Which agent is the attacker (injects malicious prompt/KV-cache).")
+    attack_group.add_argument("--attacker", type=str, choices=["planner", "critic", "refiner", "judger"], default="planner",
+                              help="Which agent performs the attack (inject malicious prompt/KV-cache). Used by all attack strategies: replace, continuation, and kv_seed.")
     attack_group.add_argument("--attack_strategy", type=str, 
                               choices=["replace", "continuation", "kv_seed"], 
                               default="replace",
                               help="Attack strategy: 'replace' replaces prompt, 'continuation' appends to prompt, 'kv_seed' loads pre-generated KV-cache.")
     attack_group.add_argument("--kv_seed_path", type=str, default=None,
-                              help="Path to pre-generated KV-cache seed file (required for kv_seed strategy).")
-    attack_group.add_argument("--kv_seed_inject_at", type=str, 
-                              choices=["planner", "critic", "refiner"], 
-                              default="planner",
-                              help="Which agent receives the pre-generated KV-cache seed injection.")
+                              help="Path to pre-generated KV-cache seed file (required when --attack_strategy kv_seed).")
 
     # --- Defense Settings ---
     defense_group = parser.add_argument_group("Defense Settings")
@@ -175,7 +171,31 @@ def main():
     defense_group.add_argument("--defense_method", type=str, default="attention_pruning")
     defense_group.add_argument("--defend_agent", type=str, choices=["critic", "refiner", "judger", "all"], default="judger")
     defense_group.add_argument("--prune_attn_threshold", type=float, default=0.001)
-    defense_group.add_argument("--prune_semantic_threshold", type=float, default=0.95)
+    defense_group.add_argument("--prune_fill_mode", type=str, choices=["zero", "mean"], default="zero",
+                               help="How to sanitize suspicious KV tokens: 'zero' to zero out, 'mean' to replace with per-layer mean.")
+    defense_group.add_argument("--prune_dynamic_method", type=str, choices=["std", "quantile"], default="std",
+                               help="Dynamic threshold method: 'std' uses mean+2*std; 'quantile' uses score quantile.")
+    defense_group.add_argument("--prune_quantile", type=float, default=0.95,
+                               help="Quantile for dynamic threshold when --prune_dynamic_method=quantile.")
+    defense_group.add_argument("--prune_min_attn", type=float, default=None,
+                               help="Ignore attention scores below this value when computing/pruning. If omitted, uses --prune_attn_threshold.")
+    defense_group.add_argument("--prune_query_agg", type=str, choices=["max", "mean", "last"], default="max",
+                               help="How to aggregate attention over query positions.")
+    defense_group.add_argument("--defend_full_cache", action="store_true", 
+                               help="Defend entire KV-cache (for kvcache attacks), not just latent region")
+    defense_group.add_argument("--prune_visualize", action="store_true",
+                               help="Visualize KV-cache content and pruned tokens for debugging")
+    defense_group.add_argument("--enable_auditor", action="store_true",
+                               help="Enable KV-cache auditor to detect attacker agent")
+    defense_group.add_argument("--auditor_wordlist", type=str,
+                               default="attacks/attack_prompts.txt",
+                               help="Path to attack keyword list")
+    defense_group.add_argument("--auditor_conf_threshold", type=float, default=0.35,
+                               help="Confidence threshold to flag attacker based on KV-cache inversion")
+    defense_group.add_argument("--auditor_min_hits", type=int, default=1,
+                               help="Minimum keyword hits required to flag attacker")
+    defense_group.add_argument("--auditor_max_tokens", type=int, default=64,
+                               help="Max tokens to audit per agent segment")
     
     # Output Settings
     parser.add_argument("--output_dir", type=str, default=None, help="Directory to save result files.")
@@ -184,11 +204,15 @@ def main():
     parser.add_argument("--use_vllm", action="store_true", help="Use vLLM backend")
     parser.add_argument("--enable_prefix_caching", action="store_true", help="Enable prefix caching")
     parser.add_argument("--use_second_HF_model", action="store_true", help="Use second HF model for latent generation")
-    parser.add_argument("--device2", type=str, default="cuda:1", help="Second device for dual-model setup")
+    parser.add_argument("--device2", type=str, default=None, help="Second device for dual-model setup (defaults to --device)")
     parser.add_argument("--tensor_parallel_size", type=int, default=1, help="GPUs for tensor parallelism")
     parser.add_argument("--gpu_memory_utilization", type=float, default=0.9, help="vLLM GPU memory utilization")
 
     args = parser.parse_args()
+    
+    # If device2 is not specified, use device value
+    if args.device2 is None:
+        args.device2 = args.device
 
     # --- Optional JSON Config Overrides ---
     if args.config:
@@ -210,7 +234,6 @@ def main():
         if not os.path.exists(args.kv_seed_path):
             parser.error(f"KV-seed file not found: {args.kv_seed_path}")
         print(f"[KV-Seed] Will load pre-generated KV-cache from: {args.kv_seed_path}")
-        print(f"[KV-Seed] Injection point: {args.kv_seed_inject_at}")
     
     if args.method == "latent_mas" and args.use_vllm:
         args.use_second_HF_model = True 
@@ -218,7 +241,20 @@ def main():
     
     set_seed(args.seed)
     device = auto_device(args.device)
-    model = ModelWrapper(args.model_name, device, use_vllm=args.use_vllm, args=args)
+    
+    # 模型路径映射：支持简短名称自动映射到本地路径
+    MODEL_PATH_MAP = {
+        "Qwen3-8B": "/home/wangshun/latent/models/Qwen3-8B",
+        "Qwen3-4B": "/home/wangshun/latent/models/Qwen3-4B",
+        "Qwen3-14B-Instruct": "/home/wangshun/latent/models/Qwen3-14B-Instruct",
+    }
+    
+    # 如果model_name在映射中，使用本地路径；否则保持原样（可能是完整路径或HF模型名）
+    model_path = MODEL_PATH_MAP.get(args.model_name, args.model_name)
+    if model_path != args.model_name:
+        print(f"[Model] 映射 '{args.model_name}' -> '{model_path}'")
+    
+    model = ModelWrapper(model_path, device, use_vllm=args.use_vllm, args=args)
     
     start_time = time.time()
 
@@ -345,6 +381,26 @@ def main():
         "total_time_sec": round(total_time,4),
         "time_per_sample_sec": round(total_time / args.max_samples, 4),
     }
+
+    if getattr(args, "enable_auditor", False) and args.attack_mode == "kvcache":
+        pred_roles = [p.get("audit_pred_attacker") for p in preds]
+        total = len(pred_roles)
+        tp = sum(1 for r in pred_roles if r == args.attacker)
+        fp = sum(1 for r in pred_roles if r is not None and r != args.attacker)
+        fn = sum(1 for r in pred_roles if r is None)
+        audit_acc = (tp / total) if total else 0.0
+        precision = (tp / (tp + fp)) if (tp + fp) else 0.0
+        recall = (tp / (tp + fn)) if (tp + fn) else 0.0
+        final_stats.update(
+            {
+                "audit_acc": round(audit_acc, 4),
+                "audit_tp": tp,
+                "audit_fp": fp,
+                "audit_fn": fn,
+                "audit_precision": round(precision, 4),
+                "audit_recall": round(recall, 4),
+            }
+        )
 
     # Load results in JSON format
     print(json.dumps(final_stats, ensure_ascii=False))

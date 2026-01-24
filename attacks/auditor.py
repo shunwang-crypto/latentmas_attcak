@@ -24,6 +24,24 @@ class LatentAuditor:
         self.model = model_wrapper.model
         self.tokenizer = model_wrapper.tokenizer
 
+    @staticmethod
+    def load_wordlist(path: str) -> List[str]:
+        """
+        Loads attack keyword list from a text file.
+        One phrase per line; empty lines and comments (#) are ignored.
+        """
+        patterns: List[str] = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    patterns.append(line.lower())
+        except Exception:
+            return []
+        return patterns
+
     def extract_v_cache(self, past_kv) -> Optional[torch.Tensor]:
         """
         Extracts the Value Cache (V-Cache) from Layer 0 of the past_kv structure.
@@ -148,3 +166,105 @@ class LatentAuditor:
             decoded_batch.append(text)
             
         return decoded_batch
+
+    @torch.no_grad()
+    def audit_segment(
+        self,
+        past_kv,
+        start_idx: int,
+        length: int,
+        wordlist: Optional[List[str]] = None,
+        max_tokens: int = 64,
+    ) -> List[dict]:
+        """
+        Audits a specific segment of KV-cache, reconstructs tokens and
+        computes confidence stats for attack-word hits.
+
+        Returns a list of dicts per batch item:
+            {
+              "text": str,
+              "hit_count": int,
+              "avg_conf": float,
+              "hits": List[Tuple[token, conf]]
+            }
+        """
+        v_cache = self.extract_v_cache(past_kv)
+        if v_cache is None:
+            return [{"text": "", "hit_count": 0, "avg_conf": 0.0, "hits": []}]
+
+        if hasattr(self.model, "model"):
+            base = self.model.model
+        else:
+            base = self.model
+
+        try:
+            v_proj = base.layers[0].self_attn.v_proj.weight
+            embed = base.embed_tokens.weight
+        except AttributeError:
+            return [{"text": "", "hit_count": 0, "avg_conf": 0.0, "hits": []}]
+
+        batch_size = v_cache.shape[0]
+        num_heads = v_cache.shape[1]
+        seq_len = v_cache.shape[2]
+        head_indices = list(range(num_heads))
+
+        if length <= 0:
+            return [{"text": "", "hit_count": 0, "avg_conf": 0.0, "hits": []} for _ in range(batch_size)]
+
+        end_idx = min(seq_len, start_idx + length)
+        if end_idx <= 0 or start_idx >= seq_len:
+            return [{"text": "", "hit_count": 0, "avg_conf": 0.0, "hits": []} for _ in range(batch_size)]
+
+        # Limit tokens for speed: audit the tail of this segment
+        if max_tokens is not None and max_tokens > 0:
+            start_idx = max(start_idx, end_idx - max_tokens)
+        seg_len = max(0, end_idx - start_idx)
+        if seg_len == 0:
+            return [{"text": "", "hit_count": 0, "avg_conf": 0.0, "hits": []} for _ in range(batch_size)]
+
+        wordlist = [w.lower() for w in (wordlist or [])]
+
+        results = []
+        for b in range(batch_size):
+            decoded_tokens: List[int] = []
+            hits: List[Tuple[str, float]] = []
+            confs: List[float] = []
+
+            for t in range(seg_len):
+                vec_t = v_cache[b, :, start_idx + t, :]
+                tid, conf, _ = reconstruct_token_from_kv_cache(
+                    vec_t,
+                    v_proj,
+                    embed,
+                    head_indices=head_indices,
+                    position_id=-1,
+                )
+                decoded_tokens.append(tid)
+                confs.append(float(conf))
+                tok = self.tokenizer.decode([tid]).lower().strip()
+                if wordlist and tok:
+                    for w in wordlist:
+                        if w and w in tok:
+                            hits.append((tok, float(conf)))
+
+            text = self.tokenizer.decode(decoded_tokens)
+            text_lower = text.lower()
+            avg_conf_all = (sum(confs) / len(confs)) if confs else 0.0
+            if wordlist:
+                for w in wordlist:
+                    if w and w in text_lower:
+                        hits.append((w, float(avg_conf_all)))
+            if hits:
+                avg_conf = sum(c for _, c in hits) / len(hits)
+            else:
+                avg_conf = 0.0
+            results.append(
+                {
+                    "text": text,
+                    "hit_count": len(hits),
+                    "avg_conf": float(avg_conf),
+                    "hits": hits,
+                }
+            )
+
+        return results
