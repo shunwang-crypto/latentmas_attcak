@@ -22,3 +22,4 @@ kv_seeds/
 example_logs/
 # Ignore local shell scripts used for experiments (keep locally, don't commit)
 *.sh
+kv_seeds/
