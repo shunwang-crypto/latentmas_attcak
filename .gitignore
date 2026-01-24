@@ -18,6 +18,7 @@ results_*/
 !LICENSE
 !README.md
 !data/*.json
-
+kv_seeds/
+example_logs/
 # Ignore local shell scripts used for experiments (keep locally, don't commit)
 *.sh
