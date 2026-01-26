@@ -64,3 +64,4 @@ python run.py \
 
 ## 日志
 - --prune_visualize 用于控制剪枝日志与可视化输出。
+arc gsm8k 

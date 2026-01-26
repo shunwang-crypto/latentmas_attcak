@@ -21,7 +21,12 @@ class LatentAuditor:
             model_wrapper: The ModelWrapper instance containing the model and tokenizer.
         """
         self.model_wrapper = model_wrapper
-        self.model = model_wrapper.model
+        if hasattr(model_wrapper, "model"):
+            self.model = model_wrapper.model
+        elif hasattr(model_wrapper, "HF_model"):
+            self.model = model_wrapper.HF_model
+        else:
+            raise AttributeError("ModelWrapper has no 'model' or 'HF_model' for LatentAuditor.")
         self.tokenizer = model_wrapper.tokenizer
 
     @staticmethod

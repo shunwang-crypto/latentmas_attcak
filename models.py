@@ -285,7 +285,18 @@ class ModelWrapper:
         *,
         latent_steps: int,
         past_key_values: Optional[Tuple] = None,
+        output_attentions: bool = False,  # 新增：是否返回注意力权重
     ) -> Tuple:
+        """
+        生成 latent KV-cache。
+        
+        Args:
+            output_attentions: 如果为 True，返回 (past_kv, attentions)；否则只返回 past_kv
+        
+        Returns:
+            如果 output_attentions=False: past_key_values
+            如果 output_attentions=True: (past_key_values, attentions)
+        """
         if input_ids.dim() != 2:
             raise ValueError("input_ids must be 2D with shape [batch, seq_len]")
 
@@ -310,9 +321,16 @@ class ModelWrapper:
             past_key_values=past_key_values,
             use_cache=True,
             output_hidden_states=True,
+            output_attentions=output_attentions,  # 根据参数决定是否输出注意力
             return_dict=True,
         )
         past = outputs.past_key_values
+        
+        # 收集所有的注意力权重（如果需要）
+        # 只保留最后一步的注意力权重（用于剪枝），不累积所有步骤
+        last_attentions = None
+        if output_attentions and outputs.attentions is not None:
+            last_attentions = outputs.attentions
 
         e_t = outputs.hidden_states[0][:, -1, :]          # [B, D]
         last_hidden = outputs.hidden_states[-1][:, -1, :] # [B, D]
@@ -346,12 +364,21 @@ class ModelWrapper:
                 past_key_values=past,
                 use_cache=True,
                 output_hidden_states=True,
+                output_attentions=output_attentions,  # 最后一步输出注意力
                 return_dict=True,
             )
             past = outputs.past_key_values
             last_hidden = outputs.hidden_states[-1][:, -1, :]
+            
+            # 只保留最后一步的注意力（用于剪枝分析）
+            if output_attentions and outputs.attentions is not None:
+                last_attentions = outputs.attentions
 
-        return past
+        # 返回past_kv和最后一步的注意力权重
+        if output_attentions:
+            return past, last_attentions
+        else:
+            return past
     
     @torch.no_grad()
     def generate_latent_batch_hidden_state(

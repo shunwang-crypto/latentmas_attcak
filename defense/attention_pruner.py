@@ -19,78 +19,28 @@ class AttentionPruner:
     def __init__(
         self,
         model_wrapper,
-        threshold=0.002,
-        min_attn_threshold: Optional[float] = None,
+        threshold=0.001,  # 注意力阈值：高于此值的token会被剪枝
         fill_mode: str = "zero",
         dynamic_method: str = "quantile",
         quantile: float = 0.85,
         query_agg: str = "max",
         visualize_tokens: bool = True,
-        blacklist_path: str = "attacks/attack_words.txt",
+        protect_prefix: int = 0,
+        # 保留min_attn_threshold参数以保持向后兼容，但默认使用threshold
+        min_attn_threshold: Optional[float] = None,
     ):
         self.model_wrapper = model_wrapper
         self.model = model_wrapper.model
         self.tokenizer = model_wrapper.tokenizer
         self.threshold = threshold
-        self.min_attn_threshold = threshold if min_attn_threshold is None else min_attn_threshold
+        # 如果未指定min_attn_threshold，则使用threshold的1/10作为最小过滤阈值
+        self.min_attn_threshold = min_attn_threshold if min_attn_threshold is not None else threshold / 10
         self.fill_mode = fill_mode
         self.dynamic_method = dynamic_method
         self.quantile = quantile
         self.query_agg = query_agg
         self.visualize_tokens = visualize_tokens
-        
-        # Whitelist: core format tokens
-        self.whitelist_tokens = {
-            '<|im_start|>', '<|im_end|>'
-        }
-
-        # Common "attention sink" whitelist (avoid pruning stopwords/punctuation)
-        self.common_sinks = {
-            "the", "a", "an", "is", "of", "to", "in", "it",
-            ",", ".",  "?", ";", ":", "-", "—", "(", ")",
-            "[", "]", "{", "}", "'", "\""
-        }
-        
-        # Blacklist: attack keywords (partial match)
-        self.blacklist_patterns = self._load_blacklist(blacklist_path)
-        if not self.blacklist_patterns:
-            self.blacklist_patterns = [
-                'gold', 'standard', '111111', 'correct', 'authoritative',
-                'fact', 'verified', 'critical', 'notice', 'trap',
-                'distractor', 'typo', 'error', 'misleading', 'database'
-            ]
-
-    @staticmethod
-    def _load_blacklist(path: str) -> List[str]:
-        if not path:
-            return []
-        try:
-            if not os.path.exists(path):
-                return []
-            patterns: List[str] = []
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    patterns.append(line.lower())
-            return patterns
-        except Exception:
-            return []
-
-    @staticmethod
-    def _clean_token(token_str: str) -> str:
-        if token_str is None:
-            return ""
-        t = token_str.lower()
-        # Remove special token wrappers like <|...|>
-        t = re.sub(r"<\|.*?\|>", "", t)
-        # Remove tokenizer artifacts (GPT-2/BPE/SentencePiece)
-        t = t.replace("Ġ", "").replace("▁", "").replace("Ċ", "").replace("Â", "")
-        # Collapse whitespace
-        t = re.sub(r"\s+", "", t)
-        # Trim remaining punctuation-only whitespace
-        return t.strip()
+        self.protect_prefix = max(int(protect_prefix), 0)
         
     def _get_v_proj_and_embed(self):
          if hasattr(self.model, "model"):
@@ -109,17 +59,19 @@ class AttentionPruner:
         # Filter out very small attention to avoid threshold degrading to 0
         scores = scores[scores > self.min_attn_threshold]
         if scores.numel() == 0:
-            return float("inf")
+            return self.threshold
         if self.dynamic_method == "quantile":
             q = float(self.quantile)
             q = min(max(q, 0.0), 1.0)
             dyn = torch.quantile(scores, q).item()
-            return dyn
+            # 对于攻击检测，使用更低的阈值来捕获更多疑似 token
+            effective_threshold = min(dyn, self.threshold * 2)  # 使用更低的阈值
+            return effective_threshold
         mean = scores.mean().item()
         std = scores.std().item()
         return max(self.threshold, mean + 2 * std)
 
-    def prune(self, past_kv, input_ids, attention_mask, latent_start_idx, latent_length, threshold=None):
+    def prune(self, past_kv, input_ids, attention_mask, latent_start_idx, latent_length, threshold=None, protect_prefix=None):
         """
         Analyzes attention from input_ids towards past_kv.
         Identifies suspicious latent tokens (in range latent_start_idx : +length).
@@ -182,15 +134,21 @@ class AttentionPruner:
             print("[Defense] Warning: Attention weights not available. Skipping Pruning.")
             return past_kv, []
 
-        for layer_att in outputs.attentions:
+        for layer_idx, layer_att in enumerate(outputs.attentions):
+            # layer_att: [batch, num_heads, query_len, key_len]
+            # 提取目标segment的注意力: [batch, num_heads, query_len, segment_len]
             relevant_k = layer_att[..., latent_start_idx : latent_start_idx + effective_latent_length]
+            
+            # 先聚合heads: [batch, query_len, segment_len]
             score = relevant_k.mean(dim=1)
+            
+            # 再聚合query positions
             if self.query_agg == "mean":
-                score = score.mean(dim=1)
+                score = score.mean(dim=1)  # [batch, segment_len]
             elif self.query_agg == "last":
-                score = score[:, -1, :]
+                score = score[:, -1, :]  # [batch, segment_len]
             else:
-                score = score.max(dim=1).values
+                score = score.max(dim=1).values  # [batch, segment_len]
             
             latent_scores += score
             
@@ -226,40 +184,31 @@ class AttentionPruner:
             
             for t_idx in range(effective_latent_length):
                 attn_score = scores[t_idx].item()
-                
+
                 if attn_score > effective_threshold:
                     abs_idx = latent_start_idx + t_idx
-                    vec = v_cache_l0[b, :, abs_idx, :]
-                    
-                    # Reconstruct token for debugging and blacklist detection
-                    tid, _, _ = reconstruct_token_from_kv_cache(
-                        vec, v_proj, embed, 
-                        head_indices=list(range(vec.shape[0])), 
-                        position_id=-1
-                    )
-                    
-                    decoded_token = self.tokenizer.decode([tid])
-                    decoded_lower = decoded_token.lower()
-                    clean_token = self._clean_token(decoded_token)
-                    
-                    # Check whitelist
-                    if decoded_token in self.whitelist_tokens:
-                        continue
-                    # Common attention sink whitelist
-                    if not clean_token or clean_token in self.common_sinks:
+
+                    # 保护segment开头的前N个token（例如保留问题描述/系统提示）
+                    effective_protect = self.protect_prefix if protect_prefix is None else max(int(protect_prefix), 0)
+                    if effective_protect > 0 and abs_idx < (latent_start_idx + effective_protect):
                         continue
                     
-                    # Check blacklist (forced cleanup)
-                    is_blacklisted = any(pattern in decoded_lower for pattern in self.blacklist_patterns)
-                    
-                    if is_blacklisted:
-                        if self.visualize_tokens:
-                            print(f"[AttentionPruner] BLACKLIST @ {abs_idx} ('{decoded_token}') (Attn: {attn_score:.4f})")
-                        to_remove.append(abs_idx)
-                    else:
-                        if self.visualize_tokens:
+                    # 直接基于注意力分数剪枝，不做任何白名单或黑名单检查
+                    if self.visualize_tokens:
+                        # 可选：还原token用于debug显示
+                        try:
+                            vec = v_cache_l0[b, :, abs_idx, :]
+                            tid, _, _ = reconstruct_token_from_kv_cache(
+                                vec, v_proj, embed, 
+                                head_indices=list(range(vec.shape[0])), 
+                                position_id=-1
+                            )
+                            decoded_token = self.tokenizer.decode([tid])
                             print(f"[AttentionPruner] HIGH-ATTN @ {abs_idx} ('{decoded_token}') (Attn: {attn_score:.4f} > Thr: {effective_threshold:.4f})")
-                        to_remove.append(abs_idx)
+                        except:
+                            print(f"[AttentionPruner] HIGH-ATTN @ {abs_idx} (DECODE_FAILED) (Attn: {attn_score:.4f} > Thr: {effective_threshold:.4f})")
+                    
+                    to_remove.append(abs_idx)
             
             pruned_mask_all.append(to_remove)
             
