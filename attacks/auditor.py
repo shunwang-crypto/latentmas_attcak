@@ -1,12 +1,16 @@
 import torch
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 try:
     from transformers.cache_utils import Cache
 except ImportError:
     Cache = None
 
-from .direct_inversion import reconstruct_token_from_kv_cache
+from .direct_inversion import (
+    KVInversionEngine,
+    get_model_rotary_cos_sin,
+    reconstruct_token_from_kv_cache,
+)
 
 class LatentAuditor:
     """
@@ -28,6 +32,55 @@ class LatentAuditor:
         else:
             raise AttributeError("ModelWrapper has no 'model' or 'HF_model' for LatentAuditor.")
         self.tokenizer = model_wrapper.tokenizer
+        self._inversion_engines: Dict[Tuple[str, int], KVInversionEngine] = {}
+
+    def _base_model(self):
+        return self.model.model if hasattr(self.model, "model") else self.model
+
+    def extract_cache(
+        self, past_kv, *, source: str = "value", layer_idx: int = 0
+    ) -> Optional[torch.Tensor]:
+        """Extract one cache tensor as ``[batch, kv_heads, seq, head_dim]``."""
+        if source not in {"key", "value"}:
+            raise ValueError(f"source must be 'key' or 'value', got {source!r}")
+        item_idx = 0 if source == "key" else 1
+        try:
+            if hasattr(past_kv, "to_legacy_cache"):
+                legacy = past_kv.to_legacy_cache()
+                return legacy[layer_idx][item_idx]
+            attr = "key_cache" if source == "key" else "value_cache"
+            if hasattr(past_kv, attr):
+                return getattr(past_kv, attr)[layer_idx]
+            if hasattr(past_kv, "past_key_values"):
+                past_kv = past_kv.past_key_values
+            if isinstance(past_kv, tuple):
+                return past_kv[layer_idx][item_idx]
+        except (IndexError, TypeError, AttributeError):
+            return None
+        return None
+
+    def _engine(self, source: str, layer_idx: int) -> KVInversionEngine:
+        key = (source, int(layer_idx))
+        engine = self._inversion_engines.get(key)
+        if engine is not None:
+            return engine
+        base = self._base_model()
+        layer = base.layers[layer_idx]
+        projection = layer.self_attn.k_proj if source == "key" else layer.self_attn.v_proj
+        embed = base.embed_tokens.weight
+        prototype = embed
+        if layer_idx == 0 and hasattr(layer, "input_layernorm"):
+            # k_proj/v_proj consume the normalized residual stream. For the
+            # first layer we can construct matching token prototypes exactly.
+            with torch.no_grad():
+                prototype = layer.input_layernorm(embed)
+        engine = KVInversionEngine(
+            projection.weight,
+            embed,
+            prototype_matrix=prototype,
+        )
+        self._inversion_engines[key] = engine
+        return engine
 
     @staticmethod
     def load_wordlist(path: str) -> List[str]:
@@ -55,6 +108,9 @@ class LatentAuditor:
         Returns:
             torch.Tensor of shape [Batch, NumHeads, SeqLen, HeadDim] or None if failed.
         """
+        direct = self.extract_cache(past_kv, source="value", layer_idx=0)
+        if direct is not None:
+            return direct
         v_cache = None
         
         # Strategy 1: Try .to_legacy_cache() first (New Transformers)
@@ -90,6 +146,147 @@ class LatentAuditor:
                 return v_cache
                 
         return None
+
+    @torch.no_grad()
+    def audit_topk_records(
+        self,
+        past_kv,
+        *,
+        start_idx: int,
+        length: int,
+        source: str = "value",
+        layer_idx: int = 0,
+        top_k: int = 5,
+        position_ids: Optional[torch.Tensor] = None,
+        head_reduction: Optional[str] = None,
+        kv_alpha: float = 0.5,
+    ) -> List[List[dict]]:
+        """Return token-level Top-k inversion records without changing legacy APIs.
+
+        ``source`` selects the reconstruction path and is written verbatim into
+        every record so downstream files can distinguish ``key`` / ``value`` /
+        ``kv`` evidence (the paper conflates these under one "Inversion" name):
+
+          - ``"value"`` — invert the Value cache (no RoPE, no per-head norm).
+          - ``"key"``   — inverse-RoPE the Key cache using the model's real
+            cos/sin, then compensate Qwen3 ``k_norm``. Requires exact
+            ``position_ids`` for every physical cache position.
+          - ``"kv"``    — fuse Value and Key cosine distributions at score level
+            (``kv_alpha`` weights Value).
+
+        ``head_reduction`` defaults to ``"concat"`` for both paths. ``"mean"``
+        remains available as a scale-invariant Key ablation; on Qwen3 Layer-0
+        prompt KV, concat empirically preserves exact token recovery better.
+        """
+        if source not in {"key", "value", "kv"}:
+            raise ValueError(f"source must be 'key', 'value', or 'kv', got {source!r}")
+        if not 0.0 <= float(kv_alpha) <= 1.0:
+            raise ValueError(f"kv_alpha must be in [0, 1], got {kv_alpha}")
+        needs_key = source in {"key", "kv"}
+        needs_value = source in {"value", "kv"}
+
+        key_cache = self.extract_cache(past_kv, source="key", layer_idx=layer_idx) if needs_key else None
+        value_cache = self.extract_cache(past_kv, source="value", layer_idx=layer_idx) if needs_value else None
+        if needs_key and key_cache is None:
+            raise ValueError(f"Could not extract key cache at layer {layer_idx}")
+        if needs_value and value_cache is None:
+            raise ValueError(f"Could not extract value cache at layer {layer_idx}")
+        ref = key_cache if key_cache is not None else value_cache
+
+        batch, _, seq_len, head_dim = ref.shape
+        start = max(0, int(start_idx))
+        end = min(seq_len, start + max(0, int(length)))
+        if needs_key and position_ids is None:
+            raise ValueError("K inversion requires exact position_ids metadata")
+        if position_ids is not None:
+            if position_ids.dim() == 1:
+                position_ids = position_ids.unsqueeze(0)
+            if position_ids.shape[0] not in {1, batch} or position_ids.shape[1] < end:
+                raise ValueError(
+                    f"position_ids shape {tuple(position_ids.shape)} does not cover cache slice [0:{end}]"
+                )
+
+        key_reduction = head_reduction or "concat"
+        value_reduction = (head_reduction or "concat") if source == "value" else "concat"
+
+        engine_k = self._engine("key", layer_idx) if needs_key else None
+        engine_v = self._engine("value", layer_idx) if needs_value else None
+
+        k_norm_weight = None
+        if needs_key:
+            k_layer = self._base_model().layers[layer_idx]
+            k_norm = getattr(k_layer.self_attn, "k_norm", None)
+            if k_norm is not None and hasattr(k_norm, "weight"):
+                k_norm_weight = k_norm.weight
+
+        all_records: List[List[dict]] = []
+        for b in range(batch):
+            records: List[dict] = []
+            pos_batch = 0 if position_ids is not None and position_ids.shape[0] == 1 else b
+            for cache_idx in range(start, end):
+                absolute_pos = None
+                res_k = res_v = None
+                if needs_key:
+                    absolute_pos = int(position_ids[pos_batch, cache_idx].item())
+                    cos, sin = get_model_rotary_cos_sin(
+                        self.model,
+                        torch.tensor([[absolute_pos]], device=key_cache.device),
+                        head_dim=head_dim,
+                        device=key_cache.device,
+                        dtype=key_cache.dtype,
+                    )
+                    res_k = engine_k.reconstruct(
+                        key_cache[b, :, cache_idx, :],
+                        top_k=top_k,
+                        position_id=absolute_pos,
+                        rotary_cos=cos[0, 0],
+                        rotary_sin=sin[0, 0],
+                        projection_output_scale=k_norm_weight,
+                        head_reduction=key_reduction,
+                        return_score_vector=(source == "kv"),
+                    )
+                if needs_value:
+                    res_v = engine_v.reconstruct(
+                        value_cache[b, :, cache_idx, :],
+                        top_k=top_k,
+                        head_reduction=value_reduction,
+                        return_score_vector=(source == "kv"),
+                    )
+
+                if source == "kv":
+                    fused = kv_alpha * res_v["score_vector"] + (1.0 - kv_alpha) * res_k["score_vector"]
+                    k = max(1, min(int(top_k), fused.shape[-1]))
+                    best_scores, best_ids = torch.topk(fused, k=k)
+                    token_ids = [int(x) for x in best_ids.tolist()]
+                    scores = [float(x) for x in best_scores.tolist()]
+                    note = f"KV-fusion(alpha={kv_alpha}, key={key_reduction})"
+                    reduction_used = f"kv(value=concat,key={key_reduction})"
+                elif source == "key":
+                    token_ids = [int(x) for x in res_k["token_ids"]]
+                    scores = [float(x) for x in res_k["scores"]]
+                    note = str(res_k["note"])
+                    reduction_used = key_reduction
+                else:
+                    token_ids = [int(x) for x in res_v["token_ids"]]
+                    scores = [float(x) for x in res_v["scores"]]
+                    note = str(res_v["note"])
+                    reduction_used = value_reduction
+
+                records.append(
+                    {
+                        "source": source,
+                        "layer_idx": int(layer_idx),
+                        "cache_index": int(cache_idx),
+                        "position_id": absolute_pos,
+                        "token_ids": token_ids,
+                        "tokens": [self.tokenizer.decode([x]) for x in token_ids],
+                        "cosine_scores": scores,
+                        "head_reduction": reduction_used,
+                        "note": note,
+                    }
+                )
+            all_records.append(records)
+        return all_records
 
     @torch.no_grad()
     def audit(self, past_kv, num_tokens: int, start_idx: int = None) -> List[str]:
