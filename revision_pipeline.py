@@ -8,6 +8,14 @@ from detectors.inversion_detector import aggregate_scores
 from experiment_utils import PositionMetadata
 
 
+_TOKEN_PRUNE_STRATEGIES = {"inversion_only", "combined"}
+_SEGMENT_ROLLBACK_STRATEGIES = {"inversion_rollback", "combined_rollback"}
+_COMBINED_STRATEGIES = {"combined", "combined_rollback"}
+_INVERSION_DEFENSE_STRATEGIES = (
+    _TOKEN_PRUNE_STRATEGIES | _SEGMENT_ROLLBACK_STRATEGIES
+)
+
+
 def _cache_length(past_kv: Any) -> int:
     getter = getattr(past_kv, "get_seq_length", None)
     if callable(getter):
@@ -88,11 +96,16 @@ def record_segment(
     needs_inversion = bool(
         getattr(owner, "enable_inversion_records", False)
         or str(getattr(owner, "detector_method", "none")).endswith("inversion")
-        or getattr(owner, "defense_strategy", "none") in {"inversion_only", "combined"}
+        or getattr(owner, "detector_method", "none") in {"inversion_continuous", "combined"}
+        or getattr(owner, "defense_strategy", "none") in _INVERSION_DEFENSE_STRATEGIES
     )
     if needs_inversion:
         if auditor is None:
             raise RuntimeError("Inversion evaluation requested without LatentAuditor")
+        continuous_ids = None
+        continuous_detector = getattr(owner, "continuous_inversion_detector", None)
+        if continuous_detector is not None:
+            continuous_ids = sorted(continuous_detector.lexicon.token_ids)
         records_by_batch = auditor.audit_topk_records(
             past_kv,
             start_idx=segment["start"],
@@ -103,6 +116,7 @@ def record_segment(
             position_ids=position_ids,
             head_reduction=owner.inversion_head_reduction,
             kv_alpha=owner.kv_alpha,
+            continuous_token_ids=continuous_ids,
         )
 
     direct_results = None
@@ -129,33 +143,80 @@ def record_segment(
             owner.model,
             segment_start=segment["start"],
         )["batch_results"]
+    elif method == "attention_only":
+        attention_pruner = getattr(owner, "combined_attention_pruner", None)
+        attention_detector = getattr(owner, "attention_detector", None)
+        if attention_pruner is None or attention_detector is None or input_ids is None:
+            raise RuntimeError("Attention-only detector lacks aligned attention inputs")
+        attention_batch = attention_pruner.score_tokens(
+            past_kv,
+            input_ids,
+            attention_mask,
+            segment_start=segment["start"],
+            segment_length=segment["length"],
+        )
+        direct_results = attention_detector.score_batch(
+            attention_batch, segment_start=segment["start"]
+        )["batch_results"]
     outputs: List[Dict[str, Any]] = []
     pruned_indices: List[int] = []
     for batch_idx, records in enumerate(records_by_batch):
         detector = getattr(owner, "inversion_detector", None)
+        if method == "inversion_continuous":
+            detector = getattr(owner, "continuous_inversion_detector", None)
         scored = direct_results[batch_idx] if direct_results is not None else (
             detector.score_records(records) if detector and (
                 method.endswith("inversion")
-                or getattr(owner, "defense_strategy", "none") in {"inversion_only", "combined"}
+                or method in {"inversion_continuous", "combined"}
+                or getattr(owner, "defense_strategy", "none") in _INVERSION_DEFENSE_STRATEGIES
             ) else {
             "score": 0.0, "token_scores": [0.0] * len(records),
             "predicted_indices": [], "records": records, "details": {},
             }
         )
         scored.setdefault("records", records)
+        if method == "combined":
+            attention_pruner = getattr(owner, "combined_attention_pruner", None)
+            combined_detector = getattr(owner, "combined_detector", None)
+            if attention_pruner is None or combined_detector is None or input_ids is None:
+                raise RuntimeError("Combined detector lacks aligned attention inputs")
+            attention_batch = attention_pruner.score_tokens(
+                past_kv,
+                input_ids,
+                attention_mask,
+                segment_start=segment["start"],
+                segment_length=segment["length"],
+            )
+            fused = combined_detector.score_batch(
+                [scored["token_scores"]], attention_batch,
+                segment_start=segment["start"],
+            )["batch_results"][0]
+            fused["records"] = scored["records"]
+            scored = fused
         strategy = getattr(owner, "defense_strategy", "none")
-        score_space = "combined_minmax" if strategy == "combined" else "inversion_raw"
+        score_space = (
+            "combined_minmax"
+            if strategy in _COMBINED_STRATEGIES or method == "combined"
+            else (
+                "attention" if method == "attention_only" else
+                ("continuous_hidden" if method == "inversion_continuous" else "inversion_raw")
+            )
+        )
         segment_pruned_tokens = 0
         segment_prune_ratio = 0.0
         pre_prune_kv_tokens = _cache_length(past_kv)
-        if strategy in {"inversion_only", "combined"}:
+        if strategy in _INVERSION_DEFENSE_STRATEGIES:
             if len(records_by_batch) != 1:
-                raise RuntimeError("Inversion pruning currently requires generate_bs=1")
+                raise RuntimeError(
+                    "Inversion pruning/rollback currently requires generate_bs=1"
+                )
             attention_scores = None
-            if strategy == "combined":
+            if strategy in _COMBINED_STRATEGIES:
                 attention_pruner = getattr(owner, "combined_attention_pruner", None)
                 if attention_pruner is None or input_ids is None:
-                    raise RuntimeError("Combined pruning lacks aligned attention inputs")
+                    raise RuntimeError(
+                        "Combined pruning/rollback lacks aligned attention inputs"
+                    )
                 attention_batch = attention_pruner.score_tokens(
                     past_kv,
                     input_ids,
@@ -164,20 +225,59 @@ def record_segment(
                     segment_length=segment["length"],
                 )
                 if len(attention_batch) != 1:
-                    raise RuntimeError("Combined pruning currently requires generate_bs=1")
+                    raise RuntimeError(
+                        "Combined pruning/rollback currently requires generate_bs=1"
+                    )
                 attention_scores = attention_batch[0]
-            past_kv, pruned_indices, combined_scores, segment_prune_ratio = owner.inversion_pruner.prune(
-                past_kv,
-                segment_start=segment["start"],
-                segment_length=segment["length"],
-                semantic_scores=scored["token_scores"],
-                strategy=strategy,
-                attention_scores=attention_scores,
-                position_metadata=metadata,
+            score_strategy = (
+                "combined" if strategy in _COMBINED_STRATEGIES else "inversion_only"
             )
-            scored["token_scores"] = combined_scores
+            if strategy in _TOKEN_PRUNE_STRATEGIES:
+                past_kv, pruned_indices, decision_scores, segment_prune_ratio = owner.inversion_pruner.prune(
+                    past_kv,
+                    segment_start=segment["start"],
+                    segment_length=segment["length"],
+                    semantic_scores=scored["token_scores"],
+                    strategy=score_strategy,
+                    attention_scores=attention_scores,
+                    position_metadata=metadata,
+                )
+            else:
+                # Reuse the exact same raw/fused score construction as token
+                # pruning, but make the defense decision at segment granularity.
+                # This proves that inversion performs attacker localization while
+                # avoiding the ineffective one-token deletion seen in smoke runs.
+                if strategy == "inversion_rollback":
+                    # Preserve the detector's original precision in the raw
+                    # score space; float32 conversion is only needed for fusion.
+                    decision_scores = [float(x) for x in scored["token_scores"]]
+                else:
+                    _, decision_scores = owner.inversion_pruner.select_indices(
+                        scored["token_scores"],
+                        segment_start=segment["start"],
+                        strategy=score_strategy,
+                        attention_scores=attention_scores,
+                    )
+                decision_score = aggregate_scores(
+                    decision_scores,
+                    getattr(owner.args, "inversion_score_aggregation", "max"),
+                    getattr(owner, "inversion_top_k", 5),
+                )
+                if decision_score >= float(owner.inversion_threshold):
+                    past_kv, pruned_indices, segment_prune_ratio = (
+                        owner.inversion_pruner.rollback_segment(
+                            past_kv,
+                            segment_start=segment["start"],
+                            segment_length=segment["length"],
+                            position_metadata=metadata,
+                        )
+                    )
+                else:
+                    pruned_indices = []
+                    segment_prune_ratio = 0.0
+            scored["token_scores"] = decision_scores
             scored["score"] = aggregate_scores(
-                combined_scores,
+                decision_scores,
                 getattr(owner.args, "inversion_score_aggregation", "max"),
                 getattr(owner, "inversion_top_k", 5),
             )
@@ -222,6 +322,11 @@ def record_segment(
         # Deprecated compatibility alias; see token payload above.
         scored["is_attacker"] = bool(segment["is_attacker"])
         scored["pruned_indices"] = list(pruned_indices)
+        scored["detected_segment_start"] = int(segment["start"])
+        scored["detected_segment_end"] = int(segment["start"] + segment["length"])
+        scored["rollback_applied"] = bool(
+            strategy in _SEGMENT_ROLLBACK_STRATEGIES and pruned_indices
+        )
         scored["segment_length"] = int(segment["length"])
         scored["segment_pruned_tokens"] = int(segment_pruned_tokens)
         scored["segment_prune_ratio"] = float(segment_prune_ratio)

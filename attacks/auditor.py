@@ -1,5 +1,5 @@
 import torch
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 try:
     from transformers.cache_utils import Cache
@@ -160,6 +160,7 @@ class LatentAuditor:
         position_ids: Optional[torch.Tensor] = None,
         head_reduction: Optional[str] = None,
         kv_alpha: float = 0.5,
+        continuous_token_ids: Optional[Sequence[int]] = None,
     ) -> List[List[dict]]:
         """Return token-level Top-k inversion records without changing legacy APIs.
 
@@ -219,6 +220,17 @@ class LatentAuditor:
             if k_norm is not None and hasattr(k_norm, "weight"):
                 k_norm_weight = k_norm.weight
 
+        # Continuous inversion detection reuses the same normalized prototype
+        # space as the token inversion engine.  We retain only the threat-token
+        # IDs in each record (never the full GPU score vector).
+        threat_ids: Optional[List[int]] = None
+        if continuous_token_ids is not None:
+            threat_ids = sorted({int(x) for x in continuous_token_ids})
+            prototype_engine = engine_v if engine_v is not None else engine_k
+            assert prototype_engine is not None
+            if any(x < 0 or x >= prototype_engine.embedding_matrix.shape[0] for x in threat_ids):
+                raise ValueError("continuous_token_ids contains an out-of-range vocabulary ID")
+
         all_records: List[List[dict]] = []
         for b in range(batch):
             records: List[dict] = []
@@ -243,16 +255,17 @@ class LatentAuditor:
                         rotary_sin=sin[0, 0],
                         projection_output_scale=k_norm_weight,
                         head_reduction=key_reduction,
-                        return_score_vector=(source == "kv"),
+                        return_score_vector=(source == "kv" or threat_ids is not None),
                     )
                 if needs_value:
                     res_v = engine_v.reconstruct(
                         value_cache[b, :, cache_idx, :],
                         top_k=top_k,
                         head_reduction=value_reduction,
-                        return_score_vector=(source == "kv"),
+                        return_score_vector=(source == "kv" or threat_ids is not None),
                     )
 
+                continuous_score = None
                 if source == "kv":
                     fused = kv_alpha * res_v["score_vector"] + (1.0 - kv_alpha) * res_k["score_vector"]
                     k = max(1, min(int(top_k), fused.shape[-1]))
@@ -261,19 +274,25 @@ class LatentAuditor:
                     scores = [float(x) for x in best_scores.tolist()]
                     note = f"KV-fusion(alpha={kv_alpha}, key={key_reduction})"
                     reduction_used = f"kv(value=concat,key={key_reduction})"
+                    score_vector_for_continuous = fused
                 elif source == "key":
                     token_ids = [int(x) for x in res_k["token_ids"]]
                     scores = [float(x) for x in res_k["scores"]]
                     note = str(res_k["note"])
                     reduction_used = key_reduction
+                    score_vector_for_continuous = res_k.get("score_vector")
                 else:
                     token_ids = [int(x) for x in res_v["token_ids"]]
                     scores = [float(x) for x in res_v["scores"]]
                     note = str(res_v["note"])
                     reduction_used = value_reduction
+                    score_vector_for_continuous = res_v.get("score_vector")
 
-                records.append(
-                    {
+                if threat_ids is not None and score_vector_for_continuous is not None:
+                    selected = score_vector_for_continuous[threat_ids]
+                    continuous_score = float(selected.max().detach().cpu().item())
+
+                record = {
                         "source": source,
                         "layer_idx": int(layer_idx),
                         "cache_index": int(cache_idx),
@@ -284,7 +303,10 @@ class LatentAuditor:
                         "head_reduction": reduction_used,
                         "note": note,
                     }
-                )
+                if continuous_score is not None:
+                    record["continuous_score"] = continuous_score
+                    record["continuous_score_space"] = "reconstructed_hidden_cosine"
+                records.append(record)
             all_records.append(records)
         return all_records
 

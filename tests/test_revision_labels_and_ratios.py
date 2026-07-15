@@ -129,6 +129,55 @@ class RevisionLabelsAndRatiosTests(unittest.TestCase):
         self.assertEqual(outputs[0]["score_space"], "combined_minmax")
         self.assertTrue(all(row["score_space"] == "combined_minmax" for row in recorder.rows))
 
+    def test_inversion_rollback_removes_complete_detected_segment(self):
+        key = torch.zeros(1, 1, 4, 2)
+        recorder = _Recorder()
+        owner = _owner(recorder, strategy="inversion_rollback")
+        owner._revision_positions = PositionMetadata([[0, 1, 2, 3]])
+        cleaned, outputs, indices = record_segment(
+            owner,
+            past_kv=((key.clone(), key.clone()),),
+            segment={
+                "start": 1,
+                "length": 2,
+                "role": "planner",
+                "is_attacker": True,
+                "prompt_length": 1,
+                "latent_length": 1,
+            },
+            batch=[{"sample_id": "gsm8k:test:0", "dataset_index": 0}],
+        )
+        self.assertEqual(indices, [1, 2])
+        self.assertEqual(cleaned[0][0].shape[-2], 2)
+        self.assertEqual(owner._revision_positions.positions, [[0, 3]])
+        self.assertEqual(outputs[0]["detected_segment_start"], 1)
+        self.assertEqual(outputs[0]["detected_segment_end"], 3)
+        self.assertEqual(outputs[0]["segment_prune_ratio"], 1.0)
+        self.assertTrue(outputs[0]["rollback_applied"])
+
+    def test_inversion_rollback_keeps_segment_below_threshold(self):
+        key = torch.zeros(1, 1, 3, 2)
+        recorder = _Recorder()
+        owner = _owner(recorder, strategy="inversion_rollback")
+        owner.inversion_threshold = 0.95
+        owner.inversion_pruner = InversionPruner(threshold=0.95)
+        cleaned, outputs, indices = record_segment(
+            owner,
+            past_kv=((key.clone(), key.clone()),),
+            segment={
+                "start": 1,
+                "length": 2,
+                "role": "planner",
+                "is_attacker": True,
+                "prompt_length": 1,
+                "latent_length": 1,
+            },
+            batch=[{"sample_id": "gsm8k:test:0", "dataset_index": 0}],
+        )
+        self.assertEqual(indices, [])
+        self.assertEqual(cleaned[0][0].shape[-2], 3)
+        self.assertFalse(outputs[0]["rollback_applied"])
+
 
 if __name__ == "__main__":
     unittest.main()

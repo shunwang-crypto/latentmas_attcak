@@ -39,10 +39,13 @@ def _validate_score_space(config: Mapping[str, Any]) -> None:
     expected = {
         "inversion_only": "inversion_raw",
         "combined": "combined_minmax",
+        "inversion_rollback": "inversion_raw",
+        "combined_rollback": "combined_minmax",
     }
     if strategy not in expected:
         raise ValueError(
-            "Threshold config defense_strategy must be inversion_only or combined"
+            "Threshold config defense_strategy must be inversion_only, combined, "
+            "inversion_rollback, or combined_rollback"
         )
     if score_space != expected[strategy]:
         raise ValueError(

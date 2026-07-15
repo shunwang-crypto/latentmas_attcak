@@ -134,3 +134,46 @@ class InversionPruner:
             position_metadata.remove_indices([indices for _ in position_metadata.positions])
         ratio = len(indices) / max(1, int(segment_length))
         return _restore_cache(past_kv, cleaned), indices, token_scores, ratio
+
+    def rollback_segment(
+        self,
+        past_kv: Any,
+        *,
+        segment_start: int,
+        segment_length: int,
+        position_metadata: Optional[PositionMetadata] = None,
+    ) -> Tuple[Any, List[int], float]:
+        """Physically remove one complete Agent segment from every K/V layer.
+
+        This operation is deliberately detector-agnostic: inversion-only,
+        attention-only, and fused detectors can share the same rollback
+        primitive once their segment-level score crosses its own validation
+        threshold.  The legacy prompt-audit rollback path remains untouched.
+        """
+
+        start = int(segment_start)
+        length = int(segment_length)
+        if start < 0 or length < 0:
+            raise ValueError("segment_start and segment_length must be non-negative")
+        if length == 0:
+            return past_kv, [], 0.0
+        legacy = _legacy_cache(past_kv)
+        seq_len = int(legacy[0][0].shape[-2])
+        end = start + length
+        if end > seq_len:
+            raise IndexError("Rollback segment is outside the cache")
+        indices = list(range(start, end))
+        keep = torch.tensor(
+            [idx for idx in range(seq_len) if idx < start or idx >= end],
+            device=legacy[0][0].device,
+            dtype=torch.long,
+        )
+        cleaned = tuple(
+            (key.index_select(-2, keep), value.index_select(-2, keep))
+            for key, value in legacy
+        )
+        if position_metadata is not None:
+            position_metadata.remove_indices(
+                [indices for _ in position_metadata.positions]
+            )
+        return _restore_cache(past_kv, cleaned), indices, 1.0

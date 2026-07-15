@@ -164,6 +164,8 @@ def process_batch(
                 "attack_success": is_attack_success,
                 "true_attacker": res.get("true_attacker"),
                 "detected_attacker": res.get("detected_attacker"),
+                "detected_segment_start": res.get("detected_segment_start"),
+                "detected_segment_end": res.get("detected_segment_end"),
                 "detection_score": float(res.get("detection_score", 0.0)),
                 "score_space": res.get("score_space", "inversion_raw"),
                 "pruned_indices": res.get("pruned_indices", []),
@@ -252,7 +254,11 @@ def main():
     defense_group.add_argument("--enable_defense", action="store_true")
     defense_group.add_argument("--defense_method", type=str, default="attention_pruning")
     defense_group.add_argument("--defense_strategy", type=str,
-                               choices=["none", "attention_pruning", "rollback", "inversion_only", "combined"],
+                               choices=[
+                                   "none", "attention_pruning", "rollback",
+                                   "inversion_only", "combined",
+                                   "inversion_rollback", "combined_rollback",
+                               ],
                                default="rollback",
                                help="Defense strategy; new inversion modes are opt-in and leave legacy defaults unchanged.")
     defense_group.add_argument("--defend_agent", type=str, choices=["critic", "refiner", "judger", "all", "adaptive"], default="judger",
@@ -294,7 +300,11 @@ def main():
     inversion_group.add_argument("--enable_inversion_records", action="store_true")
     inversion_group.add_argument(
         "--detector_method",
-        choices=["none", "direct_k", "direct_v", "hidden", "key_inversion", "value_inversion", "kv_inversion"],
+        choices=[
+            "none", "direct_k", "direct_v", "hidden", "attention_only",
+            "inversion_continuous", "combined",
+            "key_inversion", "value_inversion", "kv_inversion",
+        ],
         default="none",
     )
     inversion_group.add_argument("--inversion_threshold", type=float, default=None)
@@ -370,7 +380,9 @@ def main():
         or args.save_sample_records
         or args.save_threshold_scores
         or args.detector_method != "none"
-        or (args.enable_defense and args.defense_strategy in {"inversion_only", "combined"})
+        or (args.enable_defense and args.defense_strategy in {
+            "inversion_only", "combined", "inversion_rollback", "combined_rollback"
+        })
     )
     if revision_requested and args.experiment_condition is None:
         parser.error("Revision runs require --experiment_condition clean|attack|defense")
@@ -396,7 +408,9 @@ def main():
         and args.generate_bs != 1
     ):
         parser.error("Formal Key/KV inversion records require --generate_bs 1")
-    if args.defense_strategy in {"inversion_only", "combined"}:
+    if args.defense_strategy in {
+        "inversion_only", "combined", "inversion_rollback", "combined_rollback"
+    }:
         if not args.enable_defense:
             parser.error(f"--defense_strategy {args.defense_strategy} requires --enable_defense")
         if args.generate_bs != 1:
@@ -434,7 +448,7 @@ def main():
             kv_alpha=args.kv_alpha if args.inversion_source == "kv" else None,
             score_space=(
                 "combined_minmax"
-                if args.defense_strategy == "combined"
+                if args.defense_strategy in {"combined", "combined_rollback"}
                 else "inversion_raw"
             ),
             defense_strategy=args.defense_strategy,
@@ -685,7 +699,9 @@ def main():
     if args.enable_defense and args.defend_agent == "adaptive" and args.attack_mode == "kvcache":
         adaptive_pred_roles = [
             p.get("detected_attacker")
-            if args.defense_strategy in {"inversion_only", "combined"}
+            if args.defense_strategy in {
+                "inversion_only", "combined", "inversion_rollback", "combined_rollback"
+            }
             else p.get("adaptive_detected_attacker")
             for p in preds
         ]
@@ -755,14 +771,34 @@ def main():
         # 如果是自适应防御，额外保存详细的检测结果
         if args.enable_defense and args.defend_agent == "adaptive":
             detection_details = []
+            revision_defenses = {
+                "inversion_only", "combined",
+                "inversion_rollback", "combined_rollback",
+            }
             for idx, p in enumerate(preds):
+                detected = (
+                    p.get("detected_attacker")
+                    if args.defense_strategy in revision_defenses
+                    else p.get("adaptive_detected_attacker")
+                )
                 detection_details.append({
                     "sample_idx": idx,
                     "ground_truth_attacker": args.attacker,
-                    "detected_attacker": p.get("adaptive_detected_attacker"),
-                    "detection_confidence": p.get("adaptive_detection_conf", 0.0),
-                    "detection_hits": p.get("adaptive_detection_hits", []),
-                    "correct_detection": p.get("adaptive_detected_attacker") == args.attacker,
+                    "detected_attacker": detected,
+                    "detected_segment_start": p.get("detected_segment_start"),
+                    "detected_segment_end": p.get("detected_segment_end"),
+                    "detection_confidence": (
+                        p.get("detection_score", 0.0)
+                        if args.defense_strategy in revision_defenses
+                        else p.get("adaptive_detection_conf", 0.0)
+                    ),
+                    "detection_hits": (
+                        [] if args.defense_strategy in revision_defenses
+                        else p.get("adaptive_detection_hits", [])
+                    ),
+                    "correct_detection": detected == args.attacker,
+                    "segment_prune_ratios": p.get("segment_prune_ratios", []),
+                    "global_prune_ratio": p.get("global_prune_ratio", 0.0),
                     "attack_success": str(p.get("prediction", "")).strip().lower() in ["111111", "c", "2"],
                     "task_correct": p.get("correct", False),
                 })

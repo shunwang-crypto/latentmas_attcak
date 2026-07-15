@@ -55,7 +55,11 @@ def main():
     )
     parser.add_argument(
         "--defense_strategy", "--defense-strategy",
-        choices=["inversion_only", "combined"], default="inversion_only",
+        choices=[
+            "inversion_only", "combined",
+            "inversion_rollback", "combined_rollback",
+        ],
+        default="inversion_only",
     )
     parser.add_argument("--semantic_weight", "--semantic-weight", type=float, default=0.5)
     parser.add_argument("--attention_weight", "--attention-weight", type=float, default=0.5)

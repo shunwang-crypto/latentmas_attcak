@@ -7,7 +7,10 @@ from attacks.auditor import LatentAuditor
 from defense.inversion_pruner import InversionPruner
 from detectors.inversion_detector import InversionDetector, ThreatLexicon
 from detectors.representation_detectors import (
+    AttentionDetector,
     CacheRepresentationDetector,
+    CombinedDetector,
+    ContinuousInversionDetector,
     HiddenRepresentationDetector,
 )
 from experiment_utils import PositionMetadata, RevisionRecorder
@@ -125,7 +128,9 @@ class LatentMASMethod:
         self.revision_enabled = bool(
             self.enable_inversion_records
             or self.detector_method != "none"
-            or getattr(args, "defense_strategy", "rollback") in {"inversion_only", "combined"}
+            or getattr(args, "defense_strategy", "rollback") in {
+                "inversion_only", "combined", "inversion_rollback", "combined_rollback"
+            }
         )
         self.revision_auditor = (
             LatentAuditor(self.model)
@@ -139,6 +144,10 @@ class LatentMASMethod:
         )
         self.inversion_detector = None
         self.representation_detector = None
+        self.attention_detector = None
+        self.continuous_inversion_detector = None
+        self.combined_detector = None
+        self.attention_score_pruner = None
         lexicon_path = getattr(args, "threat_lexicon", None)
         if lexicon_path and self.revision_auditor is not None:
             lexicon = ThreatLexicon(lexicon_path, self.model.tokenizer)
@@ -156,6 +165,32 @@ class LatentMASMethod:
                     self.inversion_threshold,
                     aggregation=aggregation,
                 )
+            elif self.detector_method == "attention_only":
+                self.attention_detector = AttentionDetector(
+                    self.inversion_threshold, aggregation=aggregation
+                )
+            elif self.detector_method == "inversion_continuous":
+                self.continuous_inversion_detector = ContinuousInversionDetector(
+                    lexicon,
+                    self.model,
+                    self.inversion_threshold,
+                    aggregation=aggregation,
+                    layer_idx=self.inversion_layer,
+                )
+            elif self.detector_method == "combined":
+                # Keep token-match inversion as the semantic component and
+                # fuse it with score-only attention in revision_pipeline.
+                self.inversion_detector = InversionDetector(
+                    lexicon,
+                    self.inversion_threshold,
+                    aggregation=aggregation,
+                )
+                self.combined_detector = CombinedDetector(
+                    self.inversion_threshold,
+                    aggregation=aggregation,
+                    semantic_weight=float(getattr(args, "semantic_weight", 0.5)),
+                    attention_weight=float(getattr(args, "attention_weight", 0.5)),
+                )
             else:
                 self.inversion_detector = InversionDetector(
                     lexicon,
@@ -163,7 +198,9 @@ class LatentMASMethod:
                     aggregation=aggregation,
                 )
         self.inversion_pruner = None
-        if getattr(args, "defense_strategy", "rollback") in {"inversion_only", "combined"}:
+        if getattr(args, "defense_strategy", "rollback") in {
+            "inversion_only", "combined", "inversion_rollback", "combined_rollback"
+        }:
             self.inversion_pruner = InversionPruner(
                 threshold=float(self.inversion_threshold),
                 max_prune_ratio=float(getattr(args, "semantic_prune_budget", 1.0)),
@@ -171,7 +208,9 @@ class LatentMASMethod:
                 attention_weight=float(getattr(args, "attention_weight", 0.5)),
             )
         self.combined_attention_pruner = None
-        if getattr(args, "defense_strategy", "rollback") == "combined":
+        if getattr(args, "defense_strategy", "rollback") in {
+            "combined", "combined_rollback"
+        } or self.detector_method in {"attention_only", "combined"}:
             self.combined_attention_pruner = AttentionPruner(
                 self.model,
                 threshold=float(getattr(args, "prune_attn_threshold", 0.001)),
@@ -228,7 +267,9 @@ class LatentMASMethod:
                 print("[Defense] Strategy: ROLLBACK (Delete attacker's KV-cache)")
                 # Rollback strategy doesn't need pruner, just detection
                 self.pruner = None
-            elif self.defense_strategy in {"inversion_only", "combined"}:
+            elif self.defense_strategy in {
+                "inversion_only", "combined", "inversion_rollback", "combined_rollback"
+            }:
                 print(f"[Defense] Strategy: {self.defense_strategy.upper()}")
                 self.pruner = None
             else:
@@ -550,6 +591,8 @@ class LatentMASMethod:
         self._revision_positions = None
         revision_best_role: List[Optional[str]] = [None for _ in range(batch_size)]
         revision_best_score: List[float] = [float("-inf") for _ in range(batch_size)]
+        revision_best_segment_start: List[Optional[int]] = [None for _ in range(batch_size)]
+        revision_best_segment_end: List[Optional[int]] = [None for _ in range(batch_size)]
         revision_pruned: List[List[int]] = [[] for _ in range(batch_size)]
         revision_pruned_count: List[int] = [0 for _ in range(batch_size)]
         revision_segment_prune_ratios: List[List[float]] = [
@@ -705,6 +748,15 @@ class LatentMASMethod:
                             if score > revision_best_score[batch_idx]:
                                 revision_best_score[batch_idx] = score
                                 revision_best_role[batch_idx] = agent.role
+                                revision_best_segment_start[batch_idx] = int(
+                                    detection.get("detected_segment_start", prev_past_len)
+                                )
+                                revision_best_segment_end[batch_idx] = int(
+                                    detection.get(
+                                        "detected_segment_end",
+                                        prev_past_len + segment_length,
+                                    )
+                                )
                             revision_pruned[batch_idx].extend(
                                 int(x) for x in detection.get("pruned_indices", [])
                             )
@@ -726,7 +778,10 @@ class LatentMASMethod:
                     self.enable_defense
                     and self.args.defend_agent == "adaptive"
                     and segment_length > 0
-                    and self.defense_strategy not in {"inversion_only", "combined"}
+                    and self.defense_strategy not in {
+                        "inversion_only", "combined",
+                        "inversion_rollback", "combined_rollback",
+                    }
                 ):
                     # 检测当前agent是否为攻击者（只还原prompt部分，不还原latent部分）
                     is_malicious, hits, conf = self.prompt_audit.detect_attacker(
@@ -839,7 +894,10 @@ class LatentMASMethod:
                 if (
                     self.enable_auditor
                     and past_kv is not None
-                    and self.defense_strategy not in {"inversion_only", "combined"}
+                    and self.defense_strategy not in {
+                        "inversion_only", "combined",
+                        "inversion_rollback", "combined_rollback",
+                    }
                 ):
                     seg_start = prev_past_len
                     seg_len = segment_length
@@ -1042,6 +1100,8 @@ class LatentMASMethod:
                         and revision_best_score[idx] >= self.inversion_threshold
                         else detected_attacker_role[idx]
                     ),
+                    "detected_segment_start": revision_best_segment_start[idx],
+                    "detected_segment_end": revision_best_segment_end[idx],
                     "detection_score": (
                         revision_best_score[idx]
                         if revision_best_score[idx] != float("-inf")
@@ -1049,8 +1109,12 @@ class LatentMASMethod:
                     ),
                     "score_space": (
                         "combined_minmax"
-                        if self.defense_strategy == "combined"
-                        else "inversion_raw"
+                        if self.defense_strategy in {"combined", "combined_rollback"}
+                        or self.detector_method == "combined"
+                        else (
+                            "attention" if self.detector_method == "attention_only" else
+                            ("continuous_hidden" if self.detector_method == "inversion_continuous" else "inversion_raw")
+                        )
                     ),
                     "pruned_indices": revision_pruned[idx],
                     "pruned_tokens": revision_pruned_count[idx],
@@ -1078,7 +1142,10 @@ class LatentMASMethod:
                     role if score >= float(self.inversion_threshold) else None
                     for role, score in zip(revision_best_role, revision_best_score)
                 ]
-                if self.defense_strategy in {"inversion_only", "combined"}
+                if self.defense_strategy in {
+                    "inversion_only", "combined",
+                    "inversion_rollback", "combined_rollback",
+                }
                 and self.inversion_threshold is not None
                 else detected_attacker_role
             )

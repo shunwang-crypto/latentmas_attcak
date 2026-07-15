@@ -73,6 +73,38 @@ class ThresholdBindingTests(unittest.TestCase):
                     defense_strategy="inversion_only",
                 )
 
+    def test_segment_rollback_thresholds_keep_detector_score_space(self):
+        with tempfile.TemporaryDirectory() as root:
+            raw_path = Path(root) / "inversion_rollback.json"
+            save_threshold_config(
+                str(raw_path),
+                _config(defense_strategy="inversion_rollback"),
+            )
+            self.assertEqual(
+                load_threshold_config(
+                    str(raw_path),
+                    score_space="inversion_raw",
+                    defense_strategy="inversion_rollback",
+                )["threshold"],
+                0.6,
+            )
+            fused_path = Path(root) / "combined_rollback.json"
+            save_threshold_config(
+                str(fused_path),
+                _config(
+                    defense_strategy="combined_rollback",
+                    score_space="combined_minmax",
+                ),
+            )
+            self.assertEqual(
+                load_threshold_config(
+                    str(fused_path),
+                    score_space="combined_minmax",
+                    defense_strategy="combined_rollback",
+                )["threshold"],
+                0.6,
+            )
+
     def test_kv_alpha_is_bound_only_for_kv_source(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "threshold.json"

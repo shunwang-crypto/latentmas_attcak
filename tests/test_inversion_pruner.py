@@ -49,6 +49,23 @@ class InversionPrunerTests(unittest.TestCase):
         indices, _ = pruner.select_indices([1.0, 1.0, 1.0], segment_start=5)
         self.assertEqual(indices, [7])
 
+    def test_segment_rollback_removes_same_range_from_all_layers(self):
+        layer0 = _cache(length=6)[0]
+        layer1 = tuple(tensor + 10 for tensor in layer0)
+        metadata = PositionMetadata([[0, 1, 2, 3, 4, 5]])
+        pruner = InversionPruner(threshold=0.5)
+        cleaned, indices, ratio = pruner.rollback_segment(
+            (layer0, layer1),
+            segment_start=2,
+            segment_length=3,
+            position_metadata=metadata,
+        )
+        self.assertEqual(indices, [2, 3, 4])
+        self.assertEqual(ratio, 1.0)
+        self.assertTrue(all(layer[0].shape[-2] == 3 for layer in cleaned))
+        self.assertTrue(all(layer[1].shape[-2] == 3 for layer in cleaned))
+        self.assertEqual(metadata.positions, [[0, 1, 5]])
+
 
 if __name__ == "__main__":
     unittest.main()
