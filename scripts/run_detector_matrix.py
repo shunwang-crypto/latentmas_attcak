@@ -128,8 +128,11 @@ def main() -> None:
             print(shlex.join(command))
             if args.dry_run:
                 break
-            output.mkdir(parents=True, exist_ok=True)
-            log = output / "launcher.log"
+            # run.py intentionally requires a fresh/empty revision output
+            # directory.  Keep launcher logs beside it so opening the log does
+            # not make the experiment directory non-empty before validation.
+            output.parent.mkdir(parents=True, exist_ok=True)
+            log = output.parent / f"{output.name}.launcher.log"
             with log.open("w", encoding="utf-8") as handle:
                 process = subprocess.run(
                     command, stdout=handle, stderr=subprocess.STDOUT, text=True
