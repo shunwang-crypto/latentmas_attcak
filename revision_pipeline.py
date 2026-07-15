@@ -158,6 +158,23 @@ def record_segment(
         direct_results = attention_detector.score_batch(
             attention_batch, segment_start=segment["start"]
         )["batch_results"]
+    combined_attention_batch = None
+    if method == "combined":
+        attention_pruner = getattr(owner, "combined_attention_pruner", None)
+        combined_detector = getattr(owner, "combined_detector", None)
+        if attention_pruner is None or combined_detector is None or input_ids is None:
+            raise RuntimeError("Combined detector lacks aligned attention inputs")
+        # Attention depends on the segment and batch, not on the individual
+        # record currently being fused. Compute it once rather than repeating
+        # a full model forward for every sample in the batch.
+        combined_attention_batch = attention_pruner.score_tokens(
+            past_kv,
+            input_ids,
+            attention_mask,
+            segment_start=segment["start"],
+            segment_length=segment["length"],
+        )
+
     outputs: List[Dict[str, Any]] = []
     pruned_indices: List[int] = []
     for batch_idx, records in enumerate(records_by_batch):
@@ -176,19 +193,10 @@ def record_segment(
         )
         scored.setdefault("records", records)
         if method == "combined":
-            attention_pruner = getattr(owner, "combined_attention_pruner", None)
             combined_detector = getattr(owner, "combined_detector", None)
-            if attention_pruner is None or combined_detector is None or input_ids is None:
-                raise RuntimeError("Combined detector lacks aligned attention inputs")
-            attention_batch = attention_pruner.score_tokens(
-                past_kv,
-                input_ids,
-                attention_mask,
-                segment_start=segment["start"],
-                segment_length=segment["length"],
-            )
             fused = combined_detector.score_batch(
-                [scored["token_scores"]], [attention_batch[batch_idx]],
+                [scored["token_scores"]],
+                [combined_attention_batch[batch_idx]],
                 segment_start=segment["start"],
             )["batch_results"][0]
             fused["records"] = scored["records"]
