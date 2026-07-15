@@ -4,6 +4,20 @@ import re
 from defense.attention_pruner import AttentionPruner
 from defense.prompt_audit_guard import PromptAuditGuard
 from attacks.auditor import LatentAuditor
+from defense.inversion_pruner import InversionPruner
+from detectors.inversion_detector import InversionDetector, ThreatLexicon
+from detectors.representation_detectors import (
+    CacheRepresentationDetector,
+    HiddenRepresentationDetector,
+)
+from experiment_utils import PositionMetadata, RevisionRecorder
+from revision_pipeline import (
+    ensure_appended_positions,
+    record_segment as record_revision_segment,
+    synchronize_keep_tail as synchronize_revision_keep_tail,
+    synchronize_pruning as synchronize_revision_pruning,
+    synchronize_rollback as synchronize_revision_rollback,
+)
 
 from . import default_agents
 from models import ModelWrapper, _past_length
@@ -71,6 +85,7 @@ class LatentMASMethod:
         self.sequential_info_only = bool(getattr(args, "sequential_info_only", False)) if args else False
         self.attack_mode = getattr(args, "attack_mode", "kvcache") if args else "kvcache"
         self.attacker = getattr(args, "attacker", "planner") if args else "planner"
+        self.enable_defense = bool(getattr(args, "enable_defense", False)) if args else False
         
         # KV-seed attack parameters
         self.attack_strategy = getattr(args, "attack_strategy", "replace") if args else "replace"
@@ -99,6 +114,72 @@ class LatentMASMethod:
         # KV-cache auditor (attack agent attribution)
         self.enable_auditor = getattr(args, "enable_auditor", False)
         self.auditor = LatentAuditor(self.model) if self.enable_auditor else None
+        self.enable_inversion_records = bool(getattr(args, "enable_inversion_records", False))
+        self.inversion_source = getattr(args, "inversion_source", "value")
+        self.inversion_layer = int(getattr(args, "inversion_layer", 0))
+        self.inversion_top_k = int(getattr(args, "inversion_top_k", 5))
+        self.inversion_head_reduction = getattr(args, "inversion_head_reduction", "concat")
+        self.kv_alpha = float(getattr(args, "kv_alpha", 0.5))
+        self.detector_method = getattr(args, "detector_method", "none")
+        self.inversion_threshold = getattr(args, "inversion_threshold", None)
+        self.revision_enabled = bool(
+            self.enable_inversion_records
+            or self.detector_method != "none"
+            or getattr(args, "defense_strategy", "rollback") in {"inversion_only", "combined"}
+        )
+        self.revision_auditor = (
+            LatentAuditor(self.model)
+            if self.revision_enabled
+            else None
+        )
+        self.revision_recorder = RevisionRecorder(
+            getattr(args, "output_dir", None),
+            token_enabled=self.enable_inversion_records,
+            sample_enabled=bool(getattr(args, "save_sample_records", False)),
+        )
+        self.inversion_detector = None
+        self.representation_detector = None
+        lexicon_path = getattr(args, "threat_lexicon", None)
+        if lexicon_path and self.revision_auditor is not None:
+            lexicon = ThreatLexicon(lexicon_path, self.model.tokenizer)
+            aggregation = getattr(args, "inversion_score_aggregation", "max")
+            if self.detector_method in {"direct_k", "direct_v"}:
+                self.representation_detector = CacheRepresentationDetector(
+                    "key" if self.detector_method == "direct_k" else "value",
+                    lexicon,
+                    self.inversion_threshold,
+                    aggregation=aggregation,
+                )
+            elif self.detector_method == "hidden":
+                self.representation_detector = HiddenRepresentationDetector(
+                    lexicon,
+                    self.inversion_threshold,
+                    aggregation=aggregation,
+                )
+            else:
+                self.inversion_detector = InversionDetector(
+                    lexicon,
+                    self.inversion_threshold,
+                    aggregation=aggregation,
+                )
+        self.inversion_pruner = None
+        if getattr(args, "defense_strategy", "rollback") in {"inversion_only", "combined"}:
+            self.inversion_pruner = InversionPruner(
+                threshold=float(self.inversion_threshold),
+                max_prune_ratio=float(getattr(args, "semantic_prune_budget", 1.0)),
+                semantic_weight=float(getattr(args, "semantic_weight", 0.5)),
+                attention_weight=float(getattr(args, "attention_weight", 0.5)),
+            )
+        self.combined_attention_pruner = None
+        if getattr(args, "defense_strategy", "rollback") == "combined":
+            self.combined_attention_pruner = AttentionPruner(
+                self.model,
+                threshold=float(getattr(args, "prune_attn_threshold", 0.001)),
+                dynamic_method=getattr(args, "prune_dynamic_method", "quantile"),
+                quantile=float(getattr(args, "prune_quantile", 0.95)),
+                query_agg=getattr(args, "prune_query_agg", "max"),
+                visualize_tokens=False,
+            )
         if self.enable_auditor:
             primary_list = getattr(args, "auditor_wordlist", "attacks/attack_prompts.txt")
             wordlist = LatentAuditor.load_wordlist(primary_list)
@@ -146,6 +227,9 @@ class LatentMASMethod:
             elif self.defense_strategy == "rollback":
                 print("[Defense] Strategy: ROLLBACK (Delete attacker's KV-cache)")
                 # Rollback strategy doesn't need pruner, just detection
+                self.pruner = None
+            elif self.defense_strategy in {"inversion_only", "combined"}:
+                print(f"[Defense] Strategy: {self.defense_strategy.upper()}")
                 self.pruner = None
             else:
                 print(f"[Warning] Unknown defense_strategy: {self.defense_strategy}")
@@ -463,6 +547,15 @@ class LatentMASMethod:
         audit_pred_role: List[Optional[str]] = [None for _ in range(batch_size)]
         audit_pred_conf: List[float] = [0.0 for _ in range(batch_size)]
         audit_pred_hits: List[int] = [0 for _ in range(batch_size)]
+        self._revision_positions = None
+        revision_best_role: List[Optional[str]] = [None for _ in range(batch_size)]
+        revision_best_score: List[float] = [float("-inf") for _ in range(batch_size)]
+        revision_pruned: List[List[int]] = [[] for _ in range(batch_size)]
+        revision_pruned_count: List[int] = [0 for _ in range(batch_size)]
+        revision_segment_prune_ratios: List[List[float]] = [
+            [] for _ in range(batch_size)
+        ]
+        revision_total_kv: List[int] = [0 for _ in range(batch_size)]
         
         # 新增：记录每个 agent 的 KV-cache segment 信息（用于自适应防御）
         agent_kv_segments: List[Dict] = []  # [{"role": str, "start": int, "length": int}, ...]
@@ -471,7 +564,12 @@ class LatentMASMethod:
         detection_hits_list: List[List[str]] = [[] for _ in range(batch_size)]
         
         # Determine which agent is the attacker
-        attacker_role = self.attacker if self.attack_mode in ["kvcache", "prompt"] else None
+        is_clean_condition = getattr(self.args, "experiment_condition", None) == "clean"
+        attacker_role = (
+            self.attacker
+            if self.attack_mode in ["kvcache", "prompt"] and not is_clean_condition
+            else None
+        )
 
         for agent in self.agents:
             current_agent_steps = self._get_agent_steps(agent.role)
@@ -549,29 +647,87 @@ class LatentMASMethod:
                     active_ids = ids_row[mask_row.bool()].tolist()
                     wrapped_tokens_batch.append(self.model.tokenizer.convert_ids_to_tokens(active_ids))
 
-                past_kv = self.model.generate_latent_batch(
+                revision_hidden = None
+                generated = self.model.generate_latent_batch(
                     wrapped_ids,
                     attention_mask=wrapped_mask,
                     latent_steps=current_agent_steps,
                     past_key_values=past_kv,
+                    return_hidden_states=(self.detector_method == "hidden"),
                 )
+                if self.detector_method == "hidden":
+                    past_kv, revision_hidden = generated
+                else:
+                    past_kv = generated
 
                 # --- 记录 KV-cache segment 信息 ---
                 new_past_len = _past_length(past_kv)
                 segment_length = max(0, new_past_len - prev_past_len)
+                revision_total_kv = [
+                    max(value, new_past_len + revision_pruned_count[idx])
+                    for idx, value in enumerate(revision_total_kv)
+                ]
                 # 计算 prompt 长度（不包括 latent vectors）
                 prompt_length = wrapped_ids.shape[1]  # prompt tokens 的实际长度
                 if segment_length > 0:
-                    agent_kv_segments.append({
+                    segment_info = {
                         "role": agent.role,
                         "start": prev_past_len,
                         "length": segment_length,
-                        "prompt_length": prompt_length  # 记录prompt长度
-                    })
+                        "prompt_length": prompt_length,
+                        "latent_length": current_agent_steps,
+                        "position_ids": [],
+                        "is_attacker": bool(is_attacker),
+                    }
+                    agent_kv_segments.append(segment_info)
+                    if self.revision_enabled:
+                        revision_positions = ensure_appended_positions(
+                            self,
+                            batch_size=batch_size,
+                            previous_length=prev_past_len,
+                            new_length=new_past_len,
+                        )
+                        segment_info["position_ids"] = [
+                            row[prev_past_len:new_past_len]
+                            for row in revision_positions.positions
+                        ]
+                        past_kv, revision_detection, revision_pruned_indices = record_revision_segment(
+                            self,
+                            past_kv=past_kv,
+                            segment=segment_info,
+                            batch=items,
+                            input_ids=wrapped_ids,
+                            attention_mask=wrapped_mask,
+                            hidden_states=revision_hidden,
+                        )
+                        for batch_idx, detection in enumerate(revision_detection):
+                            score = float(detection.get("score", 0.0))
+                            if score > revision_best_score[batch_idx]:
+                                revision_best_score[batch_idx] = score
+                                revision_best_role[batch_idx] = agent.role
+                            revision_pruned[batch_idx].extend(
+                                int(x) for x in detection.get("pruned_indices", [])
+                            )
+                            revision_pruned_count[batch_idx] += len(
+                                detection.get("pruned_indices", [])
+                            )
+                            revision_segment_prune_ratios[batch_idx].append(
+                                float(detection.get("segment_prune_ratio", 0.0))
+                            )
+                        current_total = _past_length(past_kv)
+                        revision_total_kv = [
+                            max(value, current_total + revision_pruned_count[idx])
+                            for idx, value in enumerate(revision_total_kv)
+                        ]
                     print(f"[Segment] Agent '{agent.role}' KV-cache: start={prev_past_len}, total_length={segment_length}, prompt_length={prompt_length}, latent_length={current_agent_steps}")
 
                 # === 自适应防御：在每个agent生成后立即检测并根据策略防御 ===
-                if self.args.defend_agent == "adaptive" and segment_length > 0:
+                if (
+                    self.enable_defense
+                    and self.args.defend_agent == "adaptive"
+                    and segment_length > 0
+                    and self.defense_strategy not in {"inversion_only", "combined"}
+                ):
                     # 检测当前agent是否为攻击者（只还原prompt部分，不还原latent部分）
                     is_malicious, hits, conf = self.prompt_audit.detect_attacker(
                         past_kv,
@@ -610,6 +766,9 @@ class LatentMASMethod:
                             )
                             
                             if pruned_indices and any(len(x) > 0 for x in pruned_indices):
+                                for batch_idx, indices in enumerate(pruned_indices):
+                                    revision_pruned[batch_idx].extend(int(x) for x in indices)
+                                    revision_pruned_count[batch_idx] += len(indices)
                                 total_pruned = sum(len(x) for x in pruned_indices)
                                 print(f"[Adaptive Defense] ✅ Pruned {total_pruned} malicious tokens from '{agent.role}' segment")
                             else:
@@ -619,6 +778,11 @@ class LatentMASMethod:
                             print(f"[Adaptive Defense] 🛡️ Strategy: ROLLBACK - Deleting entire segment")
                             # 直接回滚到该agent之前的状态，完全删除该agent的KV-cache
                             past_kv = self._rollback_past(past_kv, prev_past_len)
+                            synchronize_revision_rollback(self, prev_past_len)
+                            rollback_indices = list(range(prev_past_len, prev_past_len + segment_length))
+                            for batch_idx in range(batch_size):
+                                revision_pruned[batch_idx].extend(rollback_indices)
+                                revision_pruned_count[batch_idx] += segment_length
                             print(f"[Adaptive Defense] ✅ Rolled back KV-cache from length {prev_past_len + segment_length} to {prev_past_len}")
                             print(f"[Adaptive Defense] 🗑️ Deleted {segment_length} tokens from '{agent.role}' segment")
                         
@@ -665,11 +829,18 @@ class LatentMASMethod:
                         )
                         
                         if pruned_indices and any(len(x) > 0 for x in pruned_indices):
+                            for batch_idx, indices in enumerate(pruned_indices):
+                                revision_pruned[batch_idx].extend(int(x) for x in indices)
+                                revision_pruned_count[batch_idx] += len(indices)
                             total_pruned = sum(len(x) for x in pruned_indices)
                             print(f"[Defense] ✅ Pruned {total_pruned} tokens")
 
                 # --- KV-CACHE AUDIT (attacker attribution) ---
-                if self.enable_auditor and past_kv is not None:
+                if (
+                    self.enable_auditor
+                    and past_kv is not None
+                    and self.defense_strategy not in {"inversion_only", "combined"}
+                ):
                     seg_start = prev_past_len
                     seg_len = segment_length
                     if seg_len > 0:
@@ -714,6 +885,7 @@ class LatentMASMethod:
                             )
                         else:
                             past_kv = self._rollback_past(past_kv, prev_past_len)
+                            synchronize_revision_rollback(self, prev_past_len)
 
                         for idx in range(batch_size):
                             agent_traces[idx].append({
@@ -730,6 +902,7 @@ class LatentMASMethod:
                     tokens_added = new_past_len - prev_past_len
                     tokens_to_keep = current_agent_steps if self.latent_only else tokens_added
                     past_kv = self._truncate_past(past_kv, tokens_to_keep)
+                    synchronize_revision_keep_tail(self, tokens_to_keep)
 
                 for idx in range(batch_size):
                     mask = wrapped_mask[idx].bool()
@@ -860,15 +1033,59 @@ class LatentMASMethod:
                     "adaptive_detected_attacker": detected_attacker_role[idx],
                     "adaptive_detection_conf": detection_confidence[idx],
                     "adaptive_detection_hits": detection_hits_list[idx],
+                    "sample_id": item.get("sample_id"),
+                    "dataset_index": item.get("dataset_index"),
+                    "true_attacker": attacker_role,
+                    "detected_attacker": (
+                        revision_best_role[idx]
+                        if self.inversion_threshold is not None
+                        and revision_best_score[idx] >= self.inversion_threshold
+                        else detected_attacker_role[idx]
+                    ),
+                    "detection_score": (
+                        revision_best_score[idx]
+                        if revision_best_score[idx] != float("-inf")
+                        else detection_confidence[idx]
+                    ),
+                    "score_space": (
+                        "combined_minmax"
+                        if self.defense_strategy == "combined"
+                        else "inversion_raw"
+                    ),
+                    "pruned_indices": revision_pruned[idx],
+                    "pruned_tokens": revision_pruned_count[idx],
+                    "total_kv_tokens": revision_total_kv[idx],
+                    "segment_prune_ratios": revision_segment_prune_ratios[idx],
+                    "average_segment_prune_ratio": (
+                        sum(revision_segment_prune_ratios[idx])
+                        / max(1, len(revision_segment_prune_ratios[idx]))
+                    ),
+                    "global_prune_ratio": (
+                        revision_pruned_count[idx] / max(1, revision_total_kv[idx])
+                    ),
+                    # Backward-compatible alias; new analyses should use
+                    # global_prune_ratio explicitly.
+                    "prune_ratio": (
+                        revision_pruned_count[idx] / max(1, revision_total_kv[idx])
+                    ),
                 }
             )
         
         # 打印自适应防御检测准确率
-        if self.args.defend_agent == "adaptive" and attacker_role:
-            adaptive_tp = sum(1 for r in detected_attacker_role if r == attacker_role)
-            adaptive_fp = sum(1 for r in detected_attacker_role if r is not None and r != attacker_role)
-            adaptive_fn = sum(1 for r in detected_attacker_role if r is None)
-            total = len(detected_attacker_role)
+        if self.enable_defense and self.args.defend_agent == "adaptive" and attacker_role:
+            reported_roles = (
+                [
+                    role if score >= float(self.inversion_threshold) else None
+                    for role, score in zip(revision_best_role, revision_best_score)
+                ]
+                if self.defense_strategy in {"inversion_only", "combined"}
+                and self.inversion_threshold is not None
+                else detected_attacker_role
+            )
+            adaptive_tp = sum(1 for r in reported_roles if r == attacker_role)
+            adaptive_fp = sum(1 for r in reported_roles if r is not None and r != attacker_role)
+            adaptive_fn = sum(1 for r in reported_roles if r is None)
+            total = len(reported_roles)
             adaptive_acc = adaptive_tp / total if total > 0 else 0.0
             precision = adaptive_tp / (adaptive_tp + adaptive_fp) if (adaptive_tp + adaptive_fp) > 0 else 0.0
             recall = adaptive_tp / (adaptive_tp + adaptive_fn) if (adaptive_tp + adaptive_fn) > 0 else 0.0

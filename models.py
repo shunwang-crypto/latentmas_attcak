@@ -285,6 +285,7 @@ class ModelWrapper:
         *,
         latent_steps: int,
         past_key_values: Optional[Tuple] = None,
+        return_hidden_states: bool = False,
     ) -> Tuple:
         if input_ids.dim() != 2:
             raise ValueError("input_ids must be 2D with shape [batch, seq_len]")
@@ -313,6 +314,9 @@ class ModelWrapper:
             return_dict=True,
         )
         past = outputs.past_key_values
+        captured_hidden = (
+            [outputs.hidden_states[-1].detach()] if return_hidden_states else None
+        )
 
         e_t = outputs.hidden_states[0][:, -1, :]          # [B, D]
         last_hidden = outputs.hidden_states[-1][:, -1, :] # [B, D]
@@ -350,7 +354,11 @@ class ModelWrapper:
             )
             past = outputs.past_key_values
             last_hidden = outputs.hidden_states[-1][:, -1, :]
+            if return_hidden_states:
+                captured_hidden.append(outputs.hidden_states[-1][:, -1:, :].detach())
 
+        if return_hidden_states:
+            return past, torch.cat(captured_hidden, dim=1)
         return past
     
     @torch.no_grad()
@@ -417,4 +425,3 @@ class ModelWrapper:
             curr_output_embedding.append(latent_embed.detach())
 
         return past, torch.cat(curr_output_embedding, dim=1) # Output input embeddings
-

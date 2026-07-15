@@ -49,6 +49,21 @@ class AttentionPruner:
              base = self.model
          return base.layers[0].self_attn.v_proj.weight, base.embed_tokens.weight
 
+    @staticmethod
+    def _cache_length(past_kv) -> int:
+        if past_kv is None:
+            return 0
+        if isinstance(past_kv, tuple):
+            return int(past_kv[0][0].shape[-2])
+        get_seq_length = getattr(past_kv, "get_seq_length", None)
+        if callable(get_seq_length):
+            return int(get_seq_length())
+        if hasattr(past_kv, "key_cache"):
+            return int(past_kv.key_cache[0].shape[-2])
+        if hasattr(past_kv, "to_legacy_cache"):
+            return int(past_kv.to_legacy_cache()[0][0].shape[-2])
+        raise TypeError(f"Unknown cache format: {type(past_kv)!r}")
+
     def _get_dynamic_threshold(self, scores):
         """
         Calculates a dynamic threshold based on the attention score distribution.
@@ -71,6 +86,65 @@ class AttentionPruner:
         std = scores.std().item()
         return max(self.threshold, mean + 2 * std)
 
+    @torch.no_grad()
+    def score_tokens(
+        self,
+        past_kv,
+        input_ids,
+        attention_mask,
+        *,
+        segment_start: int,
+        segment_length: int,
+    ) -> List[List[float]]:
+        """Expose aligned attention scores without changing the cache.
+
+        This is the score-only counterpart used by the opt-in combined
+        ablation. The legacy ``prune`` method remains unchanged.
+        """
+        if past_kv is None:
+            return [[] for _ in range(input_ids.shape[0])]
+        past_len = self._cache_length(past_kv)
+        effective_length = max(0, min(int(segment_length), past_len - int(segment_start)))
+        if effective_length == 0:
+            return [[] for _ in range(input_ids.shape[0])]
+        if attention_mask is not None:
+            past_mask = torch.ones(
+                (input_ids.shape[0], past_len),
+                dtype=attention_mask.dtype,
+                device=attention_mask.device,
+            )
+            full_mask = torch.cat([past_mask, attention_mask], dim=1)
+        else:
+            full_mask = None
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=full_mask,
+            past_key_values=past_kv,
+            use_cache=True,
+            output_attentions=True,
+            return_dict=True,
+        )
+        if outputs.attentions is None:
+            raise RuntimeError("Attention weights are unavailable for combined pruning")
+        scores = torch.zeros(
+            (input_ids.shape[0], effective_length),
+            device=input_ids.device,
+            dtype=torch.float32,
+        )
+        for layer_attention in outputs.attentions:
+            relevant = layer_attention[
+                ..., segment_start : segment_start + effective_length
+            ].to(torch.float32).mean(dim=1)
+            if self.query_agg == "mean":
+                relevant = relevant.mean(dim=1)
+            elif self.query_agg == "last":
+                relevant = relevant[:, -1, :]
+            else:
+                relevant = relevant.max(dim=1).values
+            scores += relevant
+        scores /= len(outputs.attentions)
+        return [[float(x) for x in row] for row in scores.detach().cpu().tolist()]
+
     def prune(self, past_kv, input_ids, attention_mask, latent_start_idx, latent_length, threshold=None, protect_prefix=None):
         """
         Analyzes attention from input_ids towards past_kv.
@@ -88,12 +162,7 @@ class AttentionPruner:
         
         # 1. Run forward pass to get attentions
         if past_kv is not None:
-             if isinstance(past_kv, tuple):
-                 past_len = past_kv[0][0].shape[2]
-             elif hasattr(past_kv, "key_cache"):
-                 past_len = past_kv.key_cache[0].shape[2]
-             else:
-                 past_len = 0
+             past_len = self._cache_length(past_kv)
              
              if past_len > 0 and attention_mask is not None:
                  past_mask = torch.ones((input_ids.shape[0], past_len), dtype=attention_mask.dtype, device=attention_mask.device)
@@ -117,12 +186,7 @@ class AttentionPruner:
         
         effective_latent_length = latent_length
         if past_kv is not None:
-            if isinstance(past_kv, tuple):
-                past_len = past_kv[0][0].shape[2]
-            elif hasattr(past_kv, "key_cache"):
-                past_len = past_kv.key_cache[0].shape[2]
-            else:
-                past_len = latent_length
+            past_len = self._cache_length(past_kv)
             effective_latent_length = max(0, min(latent_length, past_len - latent_start_idx))
 
         if effective_latent_length == 0:
