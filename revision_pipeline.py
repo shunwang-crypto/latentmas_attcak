@@ -188,7 +188,7 @@ def record_segment(
                 segment_length=segment["length"],
             )
             fused = combined_detector.score_batch(
-                [scored["token_scores"]], attention_batch,
+                [scored["token_scores"]], [attention_batch[batch_idx]],
                 segment_start=segment["start"],
             )["batch_results"][0]
             fused["records"] = scored["records"]
