@@ -124,6 +124,18 @@ class AttentionPruner:
             output_attentions=True,
             return_dict=True,
         )
+        # Hugging Face DynamicCache is mutable: passing it back into a
+        # score-only forward can append the query tokens in place even though
+        # this method must leave the caller's cache unchanged.  Restore the
+        # original physical length before returning to the multi-agent loop.
+        current_len = self._cache_length(past_kv)
+        if current_len != past_len:
+            crop = getattr(past_kv, "crop", None)
+            if not callable(crop):
+                raise RuntimeError(
+                    "Attention scoring mutated a cache that cannot be restored"
+                )
+            crop(past_len)
         if outputs.attentions is None:
             raise RuntimeError("Attention weights are unavailable for combined pruning")
         scores = torch.zeros(
